@@ -1,0 +1,1929 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
+"""폴더를 감시하다가 저장된 코드를 학생 브라우저에 실시간으로 보여주는 읽기 전용 뷰어.
+
+사용법:
+    start_live_code.bat 더블클릭 (실행 창 live_code_app.pyw가 이 파일을 띄운다)
+    또는  uv run live_code.py <공유할 폴더> [--port 8000]
+
+학생은 http://<강사PC IP>:8000 을 연다. 외부망이면:
+    cloudflared tunnel --url http://localhost:8000
+표준 라이브러리만 쓴다.
+
+- 저장할 때마다 바뀐 줄을 표시하고, 파일별 저장 이력을 디스크에 보관한다(30일).
+- 노트북의 출력 이미지는 따로 떼어 보내므로 학생 브라우저는 한 번만 내려받는다.
+- 화면에 쓰는 라이브러리는 강사 PC가 한 번 받아 두고 직접 나눠 준다. 학생 쪽은 인터넷이 없어도 된다.
+- 시작할 때 출력되는 강사용 주소로 열면 일시정지와 "여기 보세요"를 쓸 수 있다.
+"""
+import argparse
+import atexit
+import base64
+import difflib
+import gzip
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import select
+import socket
+import struct
+import tempfile
+import threading
+import time
+import urllib.request
+import zipfile
+from collections import OrderedDict, deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+
+EXCLUDE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".idea",
+                ".vscode", ".ipynb_checkpoints", ".mypy_cache", ".pytest_cache"}
+EXCLUDE_NAMES = {".env", ".DS_Store", "credentials.json", "secrets.json"}
+EXCLUDE_SUFFIX = {".pem", ".key", ".pyc", ".png", ".jpg", ".jpeg", ".gif", ".zip",
+                  ".db", ".sqlite", ".pkl", ".pt", ".bin", ".ico", ".pdf"}
+MAX_BYTES = 300_000
+NB_MAX_BYTES = 15_000_000   # 노트북은 출력 이미지 때문에 크다
+MAX_HITS = 200
+
+MAX_VERSIONS = 80           # 파일 하나당 보관할 저장본 수
+MIN_GAP = 30                # 자동 저장이 잦을 때 저장본 사이 최소 간격(초)
+RECENT = 60                 # 이 시간(초) 안의 변경을 "방금 바뀐 줄"로 묶어 보여준다
+KEEP_DAYS = 30              # 디스크에 둔 저장 이력을 보관하는 기간
+HIST_MAX_BYTES = 300_000_000
+BLOB_MAX_BYTES = 400_000_000
+OUT_MAX = 100_000           # 출력 텍스트 한 덩어리의 최대 길이
+HTML_MAX = 300_000
+
+# 화면에서 쓰는 라이브러리. 처음 요청받을 때 CDN에서 받아 디스크에 두고 그 뒤로는 직접 준다
+CDN = "https://cdnjs.cloudflare.com/ajax/libs/"
+LIBS = ["highlight.js/11.9.0/highlight.min.js", "highlight.js/11.9.0/styles/github-dark.min.css",
+        "highlight.js/11.9.0/styles/github.min.css", "marked/12.0.2/marked.min.js",
+        "dompurify/3.1.6/purify.min.js", "turndown/7.2.0/turndown.min.js",
+        "qrcode-generator/1.4.4/qrcode.min.js", "KaTeX/0.16.9/katex.min.js", "KaTeX/0.16.9/katex.min.css"]
+LIBS += ["KaTeX/0.16.9/fonts/KaTeX_%s.woff2" % n for n in (
+    "AMS-Regular Caligraphic-Bold Caligraphic-Regular Fraktur-Bold Fraktur-Regular Main-Bold Main-BoldItalic "
+    "Main-Italic Main-Regular Math-BoldItalic Math-Italic SansSerif-Bold SansSerif-Italic SansSerif-Regular "
+    "Script-Regular Size1-Regular Size2-Regular Size3-Regular Size4-Regular Typewriter-Regular").split()]
+LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
+
+ROOT: Path
+JOIN_URL = ""
+ADMIN = ""                       # 강사만 아는 값. 일시정지와 "여기 보세요"에 필요하다
+DATA_DIR = None                  # 라이브러리와 저장 이력을 두는 곳
+HIST_DIR = None                  # 이 공유 폴더의 저장 이력. None이면 디스크에 남기지 않는다
+state = {"version": 0, "files": {}, "dirs": [], "last": None, "vseq": 0,
+         "paused": False, "point": None, "offline": False}
+log = deque(maxlen=100)          # (version, [(바뀐 파일, mtime ms)], 구조가 바뀌었는지)
+cond = threading.Condition()
+viewers = {}                     # 브라우저 id -> {"n": 열린 연결 수, "name", "ip", "since"}
+
+hist = {}                        # 경로 -> [Version, ...] 오래된 것부터
+hist_bytes = 0
+hist_lock = threading.RLock()
+load_lock = threading.Lock()     # 같은 파일을 여러 요청이 동시에 읽지 않게
+blobs = OrderedDict()            # 해시 -> (mime, bytes, 너비, 높이)
+blob_bytes = 0
+ver_seq = 0
+journal = None                   # 저장 이력을 덧붙여 적는 파일
+journal_bytes = 0
+
+lib_lock = threading.Lock()
+lib_cache = {}                   # 경로 -> (bytes, gzip)
+lib_failed = {}                  # 경로 -> 마지막으로 실패한 시각
+
+zip_lock = threading.Lock()
+zip_cache = {"version": None, "path": None}
+zip_trash = []
+
+
+# ---------------------------------------------------------------- 파일 감시
+
+def name_ok(name: str) -> bool:
+    if name in EXCLUDE_NAMES or name.startswith(".env"):
+        return False
+    return os.path.splitext(name)[1].lower() not in EXCLUDE_SUFFIX
+
+
+def size_limit(name: str) -> int:
+    return NB_MAX_BYTES if name.lower().endswith(".ipynb") else MAX_BYTES
+
+
+def scan():
+    """경로 -> (mtime_ns, 크기). scandir가 주는 stat을 그대로 써서 파일마다 따로 묻지 않는다."""
+    files, dirs = {}, []
+    stack = [("", str(ROOT))]
+    while stack:
+        prefix, path = stack.pop()
+        try:
+            it = os.scandir(path)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                name = e.name
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if name not in EXCLUDE_DIRS:
+                            dirs.append(prefix + name)
+                            stack.append((prefix + name + "/", e.path))
+                    elif e.is_file() and name_ok(name):
+                        st = e.stat()
+                        if st.st_size <= size_limit(name):
+                            files[prefix + name] = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    continue
+    dirs.sort()
+    return files, dirs
+
+
+def stat_sig(rel: str):
+    try:
+        st = os.stat(ROOT / rel)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def watcher():
+    interval = 0.3
+    tries = {}                   # 아직 못 읽은 파일 -> 시도 횟수
+    while True:
+        time.sleep(interval)
+        if state["paused"]:      # 일시정지 중에는 디스크를 보지 않는다. 풀리면 그동안의 변경이 한꺼번에 나간다
+            continue
+        t0 = time.perf_counter()
+        files, dirs = scan()
+        # 폴더가 커서 훑는 데 오래 걸리면 그만큼 천천히 돈다
+        interval = min(3.0, max(0.3, (time.perf_counter() - t0) * 10))
+        with cond:
+            old, old_dirs = state["files"], state["dirs"]
+        if files == old and dirs == old_dirs:
+            continue
+        changed = [k for k, v in files.items() if old.get(k) != v]
+        if changed:
+            time.sleep(0.05)
+        for k in list(changed):
+            # 저장이 끝나지 않았거나 반쪽짜리 노트북이면 이번에는 알리지 않고 다음에 다시 본다
+            n = tries.get(k, 0)
+            ok = stat_sig(k) == files[k] and ensure(k, files[k], strict=n < 6) is not None
+            if ok or n >= 10:
+                tries.pop(k, None)
+                continue
+            tries[k] = n + 1
+            changed.remove(k)
+            if k in old:
+                files[k] = old[k]
+            else:
+                del files[k]
+        if files == old and dirs == old_dirs:
+            continue
+        changed.sort(key=lambda k: files[k][0])
+        with cond:
+            if state["paused"]:  # 훑는 사이에 멈춤이 걸렸으면 내보내지 않는다
+                continue
+            structure = files.keys() != old.keys() or dirs != old_dirs
+            state["files"], state["dirs"] = files, dirs
+            state["version"] += 1
+            if changed:
+                state["last"] = changed[-1]
+            log.append((state["version"], [(k, files[k][0] // 1_000_000) for k in changed], structure))
+            cond.notify_all()
+
+
+def warm(files):
+    """수업 전 상태를 미리 읽어 둔다. 첫 저장부터 바뀐 줄을 보여주려면 필요하다."""
+    for rel in sorted(files, key=lambda k: files[k][0], reverse=True):
+        if hist_bytes > HIST_MAX_BYTES // 2:
+            break
+        ensure(rel, files[rel], strict=False)
+
+
+# ---------------------------------------------------------------- 읽기
+
+def safe_path(rel: str):
+    try:
+        p = (ROOT / rel).resolve()
+    except (OSError, ValueError):
+        return None
+    if ROOT not in p.parents or not p.is_file():
+        return None
+    parts = p.relative_to(ROOT).parts
+    if any(part in EXCLUDE_DIRS for part in parts[:-1]) or not name_ok(p.name):
+        return None
+    return p
+
+
+def decode(data: bytes):
+    """텍스트면 본문을, 아니면 None을 돌려준다."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):        # 파워셸의 > 는 UTF-16으로 쓴다
+        try:
+            return data.decode("utf-16").replace("\r\n", "\n")
+        except UnicodeDecodeError:
+            return None
+    if b"\0" in data:
+        return None
+    # 윈도우에서 저장한 파일은 BOM 붙은 UTF-8이나 CP949(ANSI)일 수 있다
+    for enc in ("utf-8-sig", "cp949"):
+        try:
+            return data.decode(enc).replace("\r\n", "\n")
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def sha(s: str, n=16) -> str:
+    return hashlib.sha1(s.encode("utf-8", "surrogatepass")).hexdigest()[:n]
+
+
+def join(x) -> str:
+    if isinstance(x, list):
+        return "".join(s for s in x if isinstance(s, str))
+    return x if isinstance(x, str) else ""
+
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+BLOB_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp",
+            "image/svg+xml": "svg"}
+IMG_MIMES = tuple(BLOB_EXT)
+
+
+def clean_text(s: str) -> str:
+    s = ANSI.sub("", s)
+    if "\r" in s:                # tqdm 같은 진행 막대는 마지막 상태만 남긴다
+        s = "\n".join(line.rsplit("\r", 1)[-1] for line in s.replace("\r\n", "\n").split("\n"))
+    if len(s) > OUT_MAX:
+        s = s[:OUT_MAX * 2 // 3] + "\n… (중간 생략) …\n" + s[-OUT_MAX // 3:]
+    return s
+
+
+def keep_blob(h, mime, data, w, ht):
+    global blob_bytes
+    with hist_lock:
+        if h not in blobs:
+            blobs[h] = (mime, data, w, ht)
+            blob_bytes += len(data)
+            while blob_bytes > BLOB_MAX_BYTES and len(blobs) > 1:
+                _, old = blobs.popitem(last=False)
+                blob_bytes -= len(old[1])
+
+
+def put_blob(src: str, mime: str):
+    """이미지를 따로 보관하고 (해시, 너비, 높이)를 돌려준다. 같은 그림은 한 번만 저장된다."""
+    h = sha(src, 20)
+    with hist_lock:
+        b = blobs.get(h)
+        if b:
+            blobs.move_to_end(h)
+            return h, b[2], b[3]
+    if mime == "image/svg+xml":
+        data = src.encode("utf-8", "replace")
+    else:
+        try:
+            data = base64.b64decode(src)
+        except ValueError:
+            data = b""
+    w = ht = None
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        w, ht = struct.unpack(">II", data[16:24])
+    keep_blob(h, mime, data, w, ht)
+    if HIST_DIR is not None:     # 저장 이력과 함께 디스크에도 둔다
+        f = HIST_DIR / "blobs" / f"{h}.{BLOB_EXT.get(mime, 'bin')}"
+        try:
+            if not f.exists():
+                f.write_bytes(data)
+        except OSError:
+            pass
+    return h, w, ht
+
+
+def get_blob(h: str):
+    with hist_lock:
+        b = blobs.get(h)
+    if b is None and HIST_DIR is not None and re.fullmatch(r"[0-9a-f]{20}", h):
+        for mime, ext in BLOB_EXT.items():
+            try:
+                data = (HIST_DIR / "blobs" / f"{h}.{ext}").read_bytes()
+            except OSError:
+                continue
+            keep_blob(h, mime, data, None, None)
+            return mime, data
+    return (b[0], b[1]) if b else None
+
+
+def conv_output(o):
+    if not isinstance(o, dict):
+        return None
+    t = o.get("output_type")
+    if t == "stream":
+        return {"k": "s", "e": 1 if o.get("name") == "stderr" else 0, "x": clean_text(join(o.get("text")))}
+    if t == "error":
+        tb = "\n".join(s for s in (o.get("traceback") or []) if isinstance(s, str))
+        return {"k": "e", "x": clean_text(tb or f"{o.get('ename')}: {o.get('evalue')}")}
+    data = o.get("data")
+    if not isinstance(data, dict):
+        return None
+    meta = o.get("metadata") if isinstance(o.get("metadata"), dict) else {}
+    for mime in IMG_MIMES:
+        src = join(data.get(mime))
+        if not src:
+            continue
+        h, w, ht = put_blob(src, mime)
+        m = meta.get(mime) if isinstance(meta.get(mime), dict) else {}
+        mw, mh = m.get("width"), m.get("height")
+        if isinstance(mw, (int, float)) and mw > 0:      # 레티나 그림은 표시 크기가 따로 적혀 있다
+            if isinstance(mh, (int, float)) and mh > 0:
+                w, ht = mw, mh
+            elif w and ht:
+                w, ht = mw, round(ht * mw / w)
+        out = {"k": "i", "h": h}
+        if w and ht:
+            out["w"], out["ht"] = w, ht
+        return out
+    plain = clean_text(join(data.get("text/plain")))
+    html = join(data.get("text/html"))
+    if html and len(html) <= HTML_MAX:
+        return {"k": "h", "x": html, "p": plain}
+    md = join(data.get("text/markdown")) or join(data.get("text/latex"))    # 수식 출력은 마크다운처럼 그린다
+    if md:
+        return {"k": "m", "x": md[:OUT_MAX]}
+    return {"k": "t", "x": plain} if plain else None
+
+
+def parse_nb(text: str):
+    """노트북을 화면에 필요한 것만 남긴 셀 목록으로 바꾼다. 이미지는 put_blob으로 빠진다."""
+    nb = json.loads(text)
+    if not isinstance(nb, dict):
+        raise ValueError("not a notebook")
+    meta = nb.get("metadata") if isinstance(nb.get("metadata"), dict) else {}
+    lang = ((meta.get("kernelspec") or {}).get("language")
+            or (meta.get("language_info") or {}).get("name") or "python")
+    cells = []
+    for c in nb.get("cells") or []:
+        if not isinstance(c, dict):
+            continue
+        src = join(c.get("source"))
+        t = {"markdown": "md", "code": "code"}.get(c.get("cell_type"), "raw")
+        cell = {"t": t, "s": src}
+        if t == "code":
+            n = c.get("execution_count")
+            if isinstance(n, int):
+                cell["n"] = n
+            outs = []
+            for o in c.get("outputs") or []:
+                r = conv_output(o)
+                if not r:
+                    continue
+                if r["k"] == "s" and outs and outs[-1]["k"] == "s" and outs[-1]["e"] == r["e"]:
+                    outs[-1]["x"] = clean_text(outs[-1]["x"] + r["x"])
+                else:
+                    outs.append(r)
+            if outs:
+                cell["o"] = outs
+        elif t == "md" and isinstance(c.get("attachments"), dict):
+            att = {}
+            for name, d in c["attachments"].items():
+                if isinstance(d, dict):
+                    for mime in IMG_MIMES:
+                        if join(d.get(mime)):
+                            att[name] = put_blob(join(d[mime]), mime)[0]
+                            break
+            if att:
+                cell["a"] = att
+        cell["h"] = sha(json.dumps(cell, sort_keys=True, ensure_ascii=False))
+        cell["sh"] = sha(t + "\0" + src)
+        cells.append(cell)
+    return str(lang), cells
+
+
+# ---------------------------------------------------------------- 저장 이력
+
+class Version:
+    __slots__ = ("id", "ts", "sig", "kind", "text", "cells", "lang", "key", "size", "at", "low", "resp")
+
+    def __init__(self, sig, kind, text="", cells=None, lang=""):
+        global ver_seq
+        with hist_lock:
+            ver_seq += 1
+            self.id = ver_seq
+        self.ts = sig[0] / 1e9
+        self.sig, self.kind, self.text, self.cells, self.lang = sig, kind, text, cells, lang
+        self.at = None           # 바로 앞 저장본과 처음 달라지는 줄(셀)
+        self.resp = None         # (기준 저장본 id, 응답, gzip 응답, sig)
+        if kind == "nb":
+            self.key = sha("".join(c["h"] for c in cells))
+            self.low = "\n".join(c["s"] for c in cells).lower()
+            self.size = sum(len(c["s"]) + sum(len(o.get("x", "")) for o in c.get("o", ())) for c in cells)
+        else:
+            self.key = sha(text)
+            self.low = text.lower()
+            self.size = len(text)
+
+    def lines(self):
+        t = self.text.split("\n")
+        if len(t) > 1 and t[-1] == "":
+            t.pop()
+        return t
+
+    def flat(self):
+        """비교 화면용 줄 목록. 노트북은 셀 본문만 이어 붙인다."""
+        if self.kind != "nb":
+            return self.lines()
+        out = []
+        for c in self.cells:
+            out.append({"code": "▌ 코드 셀", "md": "▌ 마크다운 셀"}.get(c["t"], "▌ 셀"))
+            out += c["s"].split("\n")
+            out.append("")
+        return out
+
+    def record(self):
+        d = {"ts": self.ts, "sig": list(self.sig), "kind": self.kind, "at": self.at}
+        if self.kind == "nb":
+            d["cells"], d["lang"] = self.cells, self.lang
+        elif self.kind == "text":
+            d["text"] = self.text
+        return d
+
+
+def build(rel: str, sig, strict: bool):
+    p = safe_path(rel)
+    if p is None:
+        return None
+    try:
+        data = p.read_bytes()
+    except OSError:              # 편집기가 쓰는 중이면 윈도우에서는 잠겨 있을 수 있다
+        return None
+    text = decode(data)
+    if text is None:
+        return Version(sig, "x")
+    if rel.lower().endswith(".ipynb"):
+        try:
+            lang, cells = parse_nb(text)
+            return Version(sig, "nb", cells=cells, lang=lang)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            if strict:
+                return None
+    return Version(sig, "text", text=text)
+
+
+def first_diff(a: Version, b: Version):
+    if a.kind != b.kind:
+        return 1
+    if b.kind == "nb":
+        have = {c["h"] for c in a.cells}
+        return next((i for i, c in enumerate(b.cells, 1) if c["h"] not in have), None)
+    x, y = a.lines(), b.lines()
+    p = 0
+    while p < len(x) and p < len(y) and x[p] == y[p]:
+        p += 1
+    return max(1, min(p + 1, len(y)))
+
+
+def place(vs, ver, replace):
+    """저장본을 목록에 넣는다. 디스크에서 다시 읽을 때도 같은 규칙을 쓴다."""
+    global hist_bytes
+    hist_bytes += ver.size
+    if replace and vs:
+        hist_bytes -= vs[-1].size
+        vs[-1] = ver
+    else:
+        vs.append(ver)
+    if len(vs) > MAX_VERSIONS:
+        hist_bytes -= vs.pop(1).size                          # 처음 상태는 남긴다
+
+
+def add_version(rel: str, ver: Version) -> Version:
+    with hist_lock:
+        vs = hist.setdefault(rel, [])
+        if not vs:
+            place(vs, ver, False)
+            journal_write("a", rel, ver)
+            return ver
+        last = vs[-1]
+        if last.kind == ver.kind and last.key == ver.key:     # 내용은 그대로, 저장 시각만 바뀜
+            last.sig = ver.sig
+            last.resp = None
+            return last
+        ver.ts = time.time()
+        ver.at = first_diff(last, ver)
+        replace = len(vs) >= 2 and last.ts - vs[-2].ts < MIN_GAP
+        place(vs, ver, replace)
+        journal_write("r" if replace else "a", rel, ver)
+        return ver
+
+
+def ensure(rel: str, sig, strict=False):
+    """sig 시점의 저장본을 돌려준다. 없으면 파일을 읽어 이력에 넣는다."""
+    with hist_lock:
+        vs = hist.get(rel)
+        if vs and vs[-1].sig == sig:
+            return vs[-1]
+    with load_lock:
+        with hist_lock:
+            vs = hist.get(rel)
+            if vs and vs[-1].sig == sig:
+                return vs[-1]
+            if state["paused"]:  # 멈춘 동안에는 디스크의 새 내용을 읽어 내보내지 않는다
+                return vs[-1] if vs else None
+        ver = build(rel, sig, strict)
+        return add_version(rel, ver) if ver else None
+
+
+def find_version(rel: str, vid: str):
+    with hist_lock:
+        return next((v for v in hist.get(rel, []) if str(v.id) == vid), None)
+
+
+def pick_base(rel: str, ver: Version):
+    """ver와 견줄 저장본. 최신본은 1분쯤 전 것과, 옛 저장본은 바로 앞 것과 견준다."""
+    with hist_lock:
+        vs = hist.get(rel) or []
+        try:
+            i = vs.index(ver)
+        except ValueError:
+            return None
+        if i == 0:
+            return None
+        if i < len(vs) - 1:
+            return vs[i - 1]
+        base = vs[0]
+        for v in vs[:i]:
+            if v.ts <= ver.ts - RECENT:
+                base = v
+        return base
+
+
+def diff_lines(a, b):
+    """b에서 바뀌거나 새로 생긴 줄 구간과, 줄이 지워진 자리(그 줄 바로 위)를 돌려준다. 1부터 센다."""
+    n, m = len(a), len(b)
+    p = 0
+    while p < n and p < m and a[p] == b[p]:
+        p += 1
+    s = 0
+    while s < n - p and s < m - p and a[n - 1 - s] == b[m - 1 - s]:
+        s += 1
+    a2, b2 = a[p:n - s], b[p:m - s]
+    if not a2 and not b2:
+        return [], []
+    if not b2:
+        return [], [p + 1]
+    if not a2 or len(a2) * len(b2) > 1_000_000:
+        return [[p + 1, p + len(b2)]], []
+    chg, dels = [], []
+    for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, a2, b2, autojunk=False).get_opcodes():
+        if tag in ("replace", "insert"):
+            chg.append([p + j1 + 1, p + j2])
+        elif tag == "delete":
+            dels.append(p + j1 + 1)
+    return chg, dels
+
+
+def mark_cells(base_cells, cells):
+    """바뀐 셀에 표시를 단다. c=1 본문이 바뀜(cl/cd: 셀 안에서 바뀐 줄), c=2 출력만 바뀜."""
+    src = {c["sh"] for c in base_cells}
+    full = {c["h"] for c in base_cells}
+    pairs = {}                   # 지금 셀 순번 -> 고치기 전 셀
+    sm = difflib.SequenceMatcher(None, [c["sh"] for c in base_cells], [c["sh"] for c in cells], autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "replace":
+            for k in range(min(i2 - i1, j2 - j1)):
+                pairs[j1 + k] = base_cells[i1 + k]
+    out = []
+    for j, c in enumerate(cells):
+        if c["sh"] not in src:
+            c = dict(c, c=1)
+            old = pairs.get(j)
+            if old is not None and old["t"] == c["t"]:
+                c["cl"], c["cd"] = diff_lines(old["s"].split("\n"), c["s"].split("\n"))
+        elif c["h"] not in full:
+            c = dict(c, c=2)
+        out.append(c)
+    return out
+
+
+def doc_payload(ver: Version, base):
+    key = base.id if base else 0
+    cached = ver.resp
+    if cached and cached[0] == key and cached[3] == ver.sig:
+        return cached[1], cached[2]
+    d = {"kind": ver.kind, "v": ver.id, "ts": int(ver.ts * 1000), "mt": ver.sig[0] // 1_000_000,
+         "at": ver.at, "base": int(base.ts * 1000) if base else None}
+    if ver.kind == "nb":
+        d["lang"] = ver.lang
+        d["cells"] = mark_cells(base.cells, ver.cells) if base and base.kind == "nb" else ver.cells
+    else:
+        d["text"] = ver.text
+        if base and base.kind == "text":
+            d["chg"], d["del"] = diff_lines(base.lines(), ver.lines())
+    raw = json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+    gz = gzip.compress(raw, 5) if len(raw) > 1024 else None
+    ver.resp = (key, raw, gz, ver.sig)
+    return raw, gz
+
+
+def unified(a, b, ctx=3):
+    """두 줄 목록의 차이를 [표시, a 줄 번호, b 줄 번호, 내용] 목록으로. 표시는 ' ', '+', '-', '@'(같은 줄 생략)."""
+    if len(a) * len(b) > 25_000_000:
+        return [["-", i, None, s] for i, s in enumerate(a, 1)] + [["+", None, j, s] for j, s in enumerate(b, 1)]
+    rows, done = [], 0
+    for group in difflib.SequenceMatcher(None, a, b, autojunk=False).get_grouped_opcodes(ctx):
+        if group[0][3] > done:
+            rows.append(["@", None, None, group[0][3] - done])
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                rows += [[" ", i1 + k + 1, j1 + k + 1, a[i1 + k]] for k in range(i2 - i1)]
+            else:
+                rows += [["-", i + 1, None, a[i]] for i in range(i1, i2)]
+                rows += [["+", None, j + 1, b[j]] for j in range(j1, j2)]
+        done = group[-1][4]
+    if rows and done < len(b):
+        rows.append(["@", None, None, len(b) - done])
+    return rows
+
+
+def search(q: str):
+    ql = q.lower()
+    with cond:
+        files = sorted(state["files"].items())
+    hits = []
+    for rel, sig in files:
+        ver = ensure(rel, sig)
+        if ver is None or ver.kind == "x" or ql not in ver.low:
+            continue
+        if ver.kind == "nb":     # 노트북은 셀 본문만 보고 번호는 셀 순번이다
+            lines = [(i, line) for i, c in enumerate(ver.cells, 1) for line in c["s"].split("\n")]
+        else:
+            lines = enumerate(ver.lines(), 1)
+        for n, line in lines:
+            if ql in line.lower():
+                hits.append({"path": rel, "line": n, "cell": ver.kind == "nb", "text": line.strip()[:200]})
+                if len(hits) >= MAX_HITS:
+                    return hits, True
+    return hits, False
+
+
+# ---------------------------------------------------------------- 저장 이력을 디스크에
+
+def journal_write(op, rel, ver):
+    """저장본 하나를 이력 파일 끝에 적는다. hist_lock을 잡은 채로 부른다."""
+    global journal_bytes
+    if journal is None:
+        return
+    line = json.dumps(dict(ver.record(), op=op, rel=rel), ensure_ascii=False) + "\n"
+    try:
+        journal.write(line)
+        journal.flush()
+    except (OSError, ValueError):
+        return
+    journal_bytes += len(line)
+    if journal_bytes > 50_000_000 and journal_bytes > 3 * hist_bytes:   # 덮어쓴 저장본이 쌓였으면 정리
+        journal_compact()
+
+
+def journal_compact():
+    """메모리에 있는 이력만 남기고 이력 파일을 다시 쓴다."""
+    global journal, journal_bytes
+    path, tmp = HIST_DIR / "journal.jsonl", HIST_DIR / "journal.tmp"
+    with hist_lock:
+        try:
+            if journal is not None:
+                journal.close()
+            journal = None
+            n = 0
+            with open(tmp, "w", encoding="utf-8") as f:
+                for rel, vs in hist.items():
+                    for v in vs:
+                        n += f.write(json.dumps(dict(v.record(), op="a", rel=rel), ensure_ascii=False) + "\n")
+            os.replace(tmp, path)
+            journal, journal_bytes = open(path, "a", encoding="utf-8"), n
+        except OSError:
+            journal = None
+
+
+def load_history():
+    """지난번에 남긴 저장 이력을 읽어 들이고, 오래된 것과 안 쓰는 그림을 치운다."""
+    global hist_bytes
+    try:
+        (HIST_DIR / "blobs").mkdir(parents=True, exist_ok=True)
+        f = open(HIST_DIR / "journal.jsonl", encoding="utf-8")
+    except FileNotFoundError:
+        f = None
+    except OSError:
+        return False
+    with hist_lock:
+        for line in f or ():
+            try:
+                d = json.loads(line)
+                ver = Version(tuple(d["sig"]), d["kind"], d.get("text", ""), d.get("cells"), d.get("lang", ""))
+                ver.ts, ver.at = float(d["ts"]), d.get("at")
+                place(hist.setdefault(d["rel"], []), ver, d.get("op") == "r")
+            except (ValueError, KeyError, TypeError):
+                continue         # 쓰다 만 줄은 건너뛴다
+        if f:
+            f.close()
+        cutoff = time.time() - KEEP_DAYS * 86400
+        used = set()
+        for vs in hist.values():
+            while len(vs) > 1 and vs[0].ts < cutoff:
+                hist_bytes -= vs.pop(0).size
+            for v in vs:
+                for c in v.cells or ():
+                    used.update(o["h"] for o in c.get("o", ()) if o.get("k") == "i")
+                    used.update(c.get("a", {}).values())
+    try:
+        for p in (HIST_DIR / "blobs").iterdir():
+            if p.stem not in used:
+                p.unlink()
+    except OSError:
+        pass
+    journal_compact()
+    return journal is not None
+
+
+# ---------------------------------------------------------------- 라이브러리, 내려받기
+
+def lib_bytes(path: str):
+    """화면용 라이브러리 파일. 디스크에 없으면 CDN에서 한 번 받아 둔다."""
+    if path not in LIBS:
+        return None
+    hit = lib_cache.get(path)
+    if hit:
+        return hit
+    with lib_lock:
+        hit = lib_cache.get(path)
+        if hit:
+            return hit
+        f = DATA_DIR / "lib" / path if DATA_DIR else None
+        data = None
+        try:
+            data = f.read_bytes() if f else None
+        except OSError:
+            pass
+        if not data:
+            if time.time() - lib_failed.get(path, 0) < 60:       # 인터넷이 없을 때 매번 기다리지 않게
+                return None
+            try:
+                req = urllib.request.Request(CDN + path, headers={"User-Agent": "live-code"})
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    data = r.read()
+            except (OSError, ValueError):
+                lib_failed[path] = time.time()
+                return None
+            try:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                tmp = f.with_name(f.name + ".tmp")
+                tmp.write_bytes(data)
+                os.replace(tmp, f)
+            except (OSError, AttributeError):
+                pass
+        hit = lib_cache[path] = (data, None if path.endswith(".woff2") else gzip.compress(data, 6))
+        return hit
+
+
+def prefetch():
+    """인터넷이 될 때 라이브러리를 모두 받아 둔다. 다 있으면 학생 쪽은 인터넷이 필요 없다."""
+    state["offline"] = all([lib_bytes(p) is not None for p in LIBS])
+
+
+def build_zip() -> str:
+    with cond:
+        version, files = state["version"], sorted(state["files"])
+    with zip_lock:
+        if zip_cache["version"] == version and zip_cache["path"] and os.path.exists(zip_cache["path"]):
+            return zip_cache["path"]
+        fd, tmp = tempfile.mkstemp(prefix="live_code_", suffix=".zip")
+        with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+            for rel in files:
+                p = safe_path(rel)
+                if p is None:
+                    continue
+                try:
+                    z.write(p, arcname=f"{ROOT.name}/{rel}")
+                except (OSError, ValueError):
+                    pass
+        if zip_cache["path"]:
+            zip_trash.append(zip_cache["path"])
+        zip_cache["version"], zip_cache["path"] = version, tmp
+        clean_zips()
+        return tmp
+
+
+def clean_zips(everything=False):
+    for p in list(zip_trash) + ([zip_cache["path"]] if everything and zip_cache["path"] else []):
+        try:
+            os.remove(p)         # 누가 내려받는 중이면 윈도우에서는 실패한다. 다음에 다시 지운다
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        if p in zip_trash:
+            zip_trash.remove(p)
+
+
+def viewer_list():
+    with cond:
+        return sorted(({"name": v["name"], "ip": v["ip"], "since": int(v["since"] * 1000)} for v in viewers.values()),
+                      key=lambda v: v["since"])
+
+
+def bump():
+    """접속자, 일시정지, 가리키기 상태가 바뀌었음을 모든 화면에 알린다. cond를 잡은 채로 부른다."""
+    state["vseq"] += 1
+    cond.notify_all()
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 75                 # 끊긴 연결이 스레드를 붙잡고 있지 않게
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="text/plain; charset=utf-8", gz=None, headers=(), cache="no-store"):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        zipped = False
+        if "gzip" in self.headers.get("Accept-Encoding", ""):
+            if gz is None and len(data) > 1024 and ctype.startswith(("text/", "application/json")):
+                gz = gzip.compress(data, 5)
+            if gz is not None:
+                data, zipped = gz, True
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        if zipped:
+            self.send_header("Content-Encoding", "gzip")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_json(self, obj):
+        self.send(200, json.dumps(obj, ensure_ascii=False, separators=(",", ":")),
+                  "application/json; charset=utf-8")
+
+    def not_found(self):
+        self.send(404, "not found")
+
+    def is_admin(self):
+        return bool(ADMIN) and hmac.compare_digest(self.headers.get("X-Admin", "").encode(), ADMIN.encode())
+
+    def client_ip(self):
+        ip = self.client_address[0]
+        if ip in ("127.0.0.1", "::1"):                  # 터널을 거치면 원래 주소가 머리말에 온다
+            ip = self.headers.get("Cf-Connecting-Ip", ip)
+        return ip[:45]
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        arg = lambda k: qs.get(k, [""])[0]
+        route = u.path
+        if route == "/":
+            return self.send(200, PAGE_RAW, "text/html; charset=utf-8", gz=PAGE_GZ)
+        if route.startswith("/lib/"):
+            hit = lib_bytes(route[5:])
+            if hit is None:
+                return self.not_found()
+            return self.send(200, hit[0], LIB_TYPES.get(os.path.splitext(route)[1], "application/octet-stream"),
+                             gz=hit[1], cache="public, max-age=31536000, immutable")
+        if route == "/api/state":
+            with cond:
+                body = {"version": state["version"], "root": ROOT.name, "join": JOIN_URL,
+                        "files": [[k, v[0] // 1_000_000] for k, v in sorted(state["files"].items())],
+                        "dirs": state["dirs"], "last": state["last"], "viewers": len(viewers),
+                        "paused": state["paused"], "point": state["point"]}
+            return self.send_json(body)
+        if route == "/api/status":   # 실행 창(live_code_app.pyw)이 1초마다 묻는다
+            with cond:
+                last = state["last"]
+                sig = state["files"].get(last)
+                body = {"root": ROOT.name, "join": JOIN_URL, "viewers": len(viewers),
+                        "files": len(state["files"]), "last": last, "paused": state["paused"],
+                        "offline": state["offline"], "saved": HIST_DIR is not None,
+                        "last_ms": sig[0] // 1_000_000 if sig else None}
+            if self.is_admin():
+                body["names"] = viewer_list()
+            return self.send_json(body)
+        if route == "/api/admin":
+            return self.send_json({"ok": self.is_admin()})
+        if route == "/api/viewers":
+            if not self.is_admin():
+                return self.send(403, "forbidden")
+            return self.send_json({"viewers": viewer_list()})
+        if route == "/api/doc":
+            return self.doc(arg("path"), arg("v"))
+        if route == "/api/diff":
+            return self.diff(arg("path"), arg("a"), arg("b"))
+        if route == "/api/history":
+            with hist_lock:
+                vs = [{"v": v.id, "ts": int(v.ts * 1000)} for v in hist.get(arg("path"), []) if v.kind != "x"]
+            return self.send_json({"versions": vs})
+        if route == "/api/blob":
+            return self.blob(arg("h"), arg("path"))
+        if route == "/api/raw":
+            return self.raw(arg("path"))
+        if route == "/api/zip":
+            return self.zip()
+        if route == "/api/search":
+            q = arg("q").strip()
+            if len(q) < 2:
+                return self.send_json({"hits": [], "more": False})
+            hits, more = search(q)
+            return self.send_json({"hits": hits, "more": more})
+        if route == "/events":
+            return self.events(arg("c"), arg("n"))
+        self.not_found()
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if not 0 <= n <= 10_000:
+            self.close_connection = True
+            return self.send(413, "too large")
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            body = {}
+        if not self.is_admin() or not isinstance(body, dict):
+            return self.send(403, "forbidden")
+        route = urlparse(self.path).path
+        if route == "/api/pause":
+            with cond:
+                state["paused"] = bool(body.get("on"))
+                bump()
+            return self.send_json({"paused": state["paused"]})
+        if route == "/api/point":
+            rel, n = body.get("path"), body.get("n")
+            with cond:
+                if isinstance(rel, str) and rel in state["files"] and isinstance(n, int) and 0 < n < 10_000_000:
+                    state["point"] = {"id": state["vseq"] + 1, "path": rel, "n": n}
+                else:
+                    state["point"] = None
+                bump()
+            return self.send_json({"point": state["point"]})
+        self.not_found()
+
+    def current(self, rel):
+        with cond:
+            sig = state["files"].get(rel)
+        return ensure(rel, sig) if sig is not None else None
+
+    def doc(self, rel, vid):
+        ver = find_version(rel, vid) if vid else self.current(rel)
+        with cond:
+            shared = rel in state["files"]
+        if ver is None or ver.kind == "x" or not shared:
+            return self.not_found()
+        raw, gz = doc_payload(ver, pick_base(rel, ver))
+        self.send(200, raw, "application/json; charset=utf-8", gz=gz)
+
+    def diff(self, rel, a, b):
+        old = find_version(rel, a)
+        new = find_version(rel, b) if b else self.current(rel)
+        with cond:
+            shared = rel in state["files"]
+        if old is None or new is None or not shared or "x" in (old.kind, new.kind):
+            return self.not_found()
+        self.send_json({"kind": "diff", "nb": new.kind == "nb", "a": int(old.ts * 1000), "b": int(new.ts * 1000),
+                        "ts": int(new.ts * 1000), "mt": new.sig[0] // 1_000_000,
+                        "rows": unified(old.flat(), new.flat())})
+
+    def blob(self, h, rel):
+        b = get_blob(h)
+        if b is None and rel and not state["paused"]:   # 메모리에서 밀려났으면 지금 파일에서 다시 꺼낸다
+            p = safe_path(rel)
+            if p is not None and rel.lower().endswith(".ipynb"):
+                try:
+                    parse_nb(decode(p.read_bytes()) or "")
+                except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                    pass
+                b = get_blob(h)
+        if b is None:
+            return self.not_found()
+        self.send(200, b[1], b[0], cache="public, max-age=31536000, immutable",
+                  headers=(("X-Content-Type-Options", "nosniff"),
+                           ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")))
+
+    def attach(self, name):
+        return ("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name))
+
+    def raw(self, rel):
+        if state["paused"]:
+            return self.send(423, "일시정지 중에는 내려받을 수 없습니다")
+        p = safe_path(rel)
+        try:
+            if p is None or p.stat().st_size > size_limit(p.name):
+                return self.not_found()
+            data = p.read_bytes()
+        except OSError:
+            return self.not_found()
+        self.send(200, data, "application/octet-stream", headers=(self.attach(p.name),))
+
+    def zip(self):
+        if state["paused"]:
+            return self.send(423, "일시정지 중에는 내려받을 수 없습니다")
+        try:
+            f = open(build_zip(), "rb")
+        except OSError:
+            return self.send(500, "zip failed")
+        with f:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(*self.attach(ROOT.name + ".zip"))
+            self.end_headers()
+            while True:
+                chunk = f.read(1 << 16)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    def events(self, cid, name):
+        cid = cid[:40] or f"conn-{id(self)}"
+        name = " ".join(name.split())[:30]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        with cond:
+            v = viewers.setdefault(cid, {"n": 0, "name": name, "ip": self.client_ip(), "since": time.time()})
+            v["n"] += 1
+            v["name"] = name
+            bump()
+        seen = vseen = None
+        quiet = 0
+        try:
+            while True:
+                with cond:
+                    cond.wait_for(lambda: state["version"] != seen or state["vseq"] != vseen, timeout=4)
+                    msg = {}
+                    v = state["version"]
+                    if v != seen:
+                        changed, structure = {}, False
+                        if seen is None:
+                            msg["init"] = True
+                        else:
+                            for ver, ch, st in log:
+                                if ver > seen:
+                                    changed.update(ch)
+                                    structure = structure or st
+                        msg.update(v=v, changed=list(changed.items()), structure=structure,
+                                   last=state["last"] if changed or seen is None else None)
+                        seen = v
+                    if state["vseq"] != vseen:
+                        vseen = state["vseq"]
+                        msg.update(viewers=len(viewers), paused=state["paused"], point=state["point"])
+                # 학생이 탭을 닫았는지 본다. 읽을 것이 있는데 비어 있으면 끊긴 연결이다
+                if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1024):
+                    return
+                if msg:
+                    self.wfile.write(("data: " + json.dumps(msg, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                else:
+                    quiet += 1
+                    if quiet % 4:
+                        continue
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+        except OSError:
+            return
+        finally:
+            with cond:
+                v = viewers.get(cid)
+                if v:
+                    v["n"] -= 1
+                    if v["n"] <= 0:
+                        del viewers[cid]
+                bump()
+
+
+PAGE = r"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live Code</title>
+<link id="hl-dark" rel="stylesheet" href="/lib/highlight.js/11.9.0/styles/github-dark.min.css">
+<link id="hl-light" rel="stylesheet" href="/lib/highlight.js/11.9.0/styles/github.min.css" disabled>
+<script defer src="/lib/highlight.js/11.9.0/highlight.min.js"></script>
+<style>
+:root{--bg:#0f1115;--panel:#151821;--hover:#1c202b;--line:#242937;--fg:#d7dae0;--mut:#7d8590;--acc:#4c8dff;--accbg:#4c8dff22;--ok:#3fb950;--bad:#f85149;--warn:#d29922;--hit:#f2cc6033;--hitln:#38321c;--chg:#13261b;--rem:#2d1619;--ptbg:#1b2c4d;--chgsoft:#3fb95014;--fs:14px;--lh:22px;--sw:280px;
+--mono:ui-monospace,SFMono-Regular,"Cascadia Code",Consolas,"D2Coding",monospace}
+:root[data-theme=light]{--bg:#fff;--panel:#f6f7f9;--hover:#eceef2;--line:#e1e4ea;--fg:#1f2328;--mut:#6b7280;--acc:#1f6feb;--accbg:#1f6feb1a;--ok:#1a7f37;--warn:#9a6700;--hit:#fff3b0;--hitln:#fff3b0;--chg:#e6ffec;--rem:#ffebe9;--ptbg:#ddeaff;--chgsoft:#1a7f3712}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.5 -apple-system,"Segoe UI","Malgun Gothic",sans-serif;display:flex;overflow:hidden}
+button{font:inherit;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:6px;height:28px;padding:0 10px;cursor:pointer;white-space:nowrap;flex-shrink:0}
+button:hover{background:var(--hover)}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+button.on{background:var(--accbg);border-color:var(--acc);color:var(--acc)}
+button.icon{width:28px;padding:0}
+aside{width:var(--sw);flex-shrink:0;background:var(--panel);display:flex;flex-direction:column;min-height:0}
+#grip{width:5px;margin:0 -2px;flex-shrink:0;cursor:col-resize;z-index:6;border-left:1px solid var(--line);background-clip:content-box}
+#grip:hover,#grip.drag{background:var(--acc)}
+body.noside aside,body.noside #grip{display:none}
+.brand{display:flex;align-items:center;gap:8px;padding:12px 12px 8px;font-weight:600;letter-spacing:.02em}
+.brand span.name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex-shrink:0}
+.dot.off{background:var(--bad)}
+body.paused .dot:not(.off){background:var(--warn)}
+.conn{font-weight:400;font-size:11px;color:var(--mut);white-space:nowrap}
+.search{padding:0 12px 10px;position:relative}
+.search input,.card input{width:100%;height:30px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:0 26px 0 10px;font:inherit;outline:none}
+.search input:focus,.card input:focus{border-color:var(--acc)}
+.search b{position:absolute;right:20px;top:5px;color:var(--mut);cursor:pointer;display:none;font-weight:400}
+#nav{flex:1;overflow:auto;padding-bottom:12px;font-size:13px}
+.foot{display:flex;align-items:center;gap:6px;padding:8px 12px;border-top:1px solid var(--line);color:var(--mut);font-size:12px}
+.foot #viewers{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body.admin #viewers{cursor:pointer;text-decoration:underline dotted}
+#me{max-width:110px;overflow:hidden;text-overflow:ellipsis}
+.row{display:flex;align-items:center;gap:4px;height:26px;padding-right:10px;cursor:pointer;white-space:nowrap;user-select:none}
+.row:hover{background:var(--hover)}
+.row.on{background:var(--accbg);color:var(--acc)}
+.row .car{width:14px;text-align:center;color:var(--mut);font-size:10px;flex-shrink:0}
+.row .nm{overflow:hidden;text-overflow:ellipsis}
+.row.dir .nm{font-weight:600}
+.row .new{width:6px;height:6px;border-radius:50%;background:var(--ok);margin-left:auto;flex-shrink:0}
+.sec{padding:10px 12px 4px;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+.hitf{padding:6px 12px 2px;font-family:var(--mono);font-size:12px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hit{display:flex;gap:8px;padding:2px 12px 2px 20px;cursor:pointer;font-family:var(--mono);font-size:12px;white-space:nowrap}
+.hit:hover{background:var(--hover)}
+.hit i{color:var(--mut);font-style:normal;min-width:28px;text-align:right;flex-shrink:0}
+.hit span{overflow:hidden;text-overflow:ellipsis}
+mark{background:var(--hit);color:inherit;border-radius:2px}
+.empty{padding:16px 12px;color:var(--mut)}
+main{flex:1;min-width:0;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:6px;height:44px;padding:0 10px;border-bottom:1px solid var(--line);flex-shrink:0}
+#crumb{flex:1;min-width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono);color:var(--mut)}
+#crumb b{color:var(--fg)}
+#when{color:var(--mut);font-size:12px;border-color:transparent;padding:0 6px;display:none}
+#when:hover{border-color:var(--line)}
+#pchip{display:none;color:var(--warn);border:1px solid var(--warn);border-radius:999px;padding:1px 10px;font-size:12px;white-space:nowrap;flex-shrink:0}
+body.paused #pchip{display:inline-block}
+#pause{display:none}
+body.admin #pause{display:inline-block}
+body.paused #pause{border-color:var(--warn);color:var(--warn)}
+#banner{display:none;align-items:center;gap:10px;padding:6px 12px;background:var(--accbg);border-bottom:1px solid var(--line);font-size:12px}
+#banner span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#banner button{height:24px}
+.codebox{flex:1;min-height:0;position:relative;display:flex}
+#scroll{flex:1;overflow:auto;position:relative}
+#code{min-width:max-content;min-height:100%;padding:12px 0;font-family:var(--mono);font-size:var(--fs);line-height:var(--lh);tab-size:4;white-space:pre;--gd:2}
+.ln{position:relative;padding-right:24px;min-height:var(--lh)}
+.ln::before{content:attr(data-n);position:sticky;left:0;display:inline-block;width:calc(var(--gd)*1ch + 28px);padding-right:12px;margin-right:4px;text-align:right;color:var(--mut);background:var(--bg);user-select:none;-webkit-user-select:none}
+#code.wrap{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+#code.wrap .ln{padding-left:calc(var(--gd)*1ch + 32px)}
+#code.wrap .ln::before{position:absolute;left:0;margin:0}
+body.admin #code:not(.diff) .ln::before{cursor:pointer}
+body.admin #code:not(.diff) .ln:hover::before{color:var(--acc)}
+.ln.chg,.ln.chg::before,.ln.add,.ln.add::before{background:var(--chg)}
+.ln.chg::before,.ln.add::before{color:var(--ok);box-shadow:inset 3px 0 var(--ok)}
+.ln.rem,.ln.rem::before{background:var(--rem)}
+.ln.rem::before{color:var(--bad);box-shadow:inset 3px 0 var(--bad)}
+.ln.gap{color:var(--mut);font-style:italic;background:var(--panel)}
+.ln.gap::before{background:var(--panel)}
+.ln.hit,.ln.hit::before{background:var(--hitln)}
+.ln.point,.ln.point::before{background:var(--ptbg)}
+.ln.point::before{color:var(--acc);box-shadow:inset 4px 0 var(--acc);font-weight:700}
+.ln.del::after,.ln.delb::after,.l.del::after,.l.delb::after{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:var(--bad);opacity:.75}
+.ln.delb::after,.l.delb::after{top:auto;bottom:0}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 transparent}50%{box-shadow:0 0 0 5px var(--accbg)}}
+#pill{position:absolute;right:20px;bottom:20px;background:var(--acc);color:#fff;border:0;border-radius:999px;height:34px;padding:0 16px;box-shadow:0 4px 16px #0006;display:none;z-index:5;max-width:80%;overflow:hidden;text-overflow:ellipsis}
+#pill:hover{background:var(--acc);filter:brightness(1.1)}
+#nb{display:none;max-width:1000px;padding:16px 24px 80px}
+.cell{margin-bottom:14px;border-left:3px solid transparent;padding-left:8px}
+.cell.flash{border-left-color:var(--acc);background:var(--hit)}
+.cell.chg1{border-left-color:var(--ok);background:var(--chgsoft)}
+.cell.chgl{border-left-color:var(--ok)}
+.cell.chg2{border-left-color:var(--acc)}
+.cell.point{border-left-color:var(--acc);background:var(--ptbg);border-radius:0 6px 6px 0;animation:pulse 1s 3}
+.cell.code{display:flex;gap:8px}
+.cnt{width:44px;flex-shrink:0;text-align:right;color:var(--mut);font-family:var(--mono);font-size:12px;padding-top:9px}
+body.admin .cnt{cursor:pointer}
+body.admin .cnt:hover{color:var(--acc)}
+.cbody{flex:1;min-width:0}
+.src{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:6px}
+.src pre,pre.out,pre.plain{margin:0;font-family:var(--mono);font-size:var(--fs);line-height:var(--lh);tab-size:4}
+.src pre{padding:8px 0;overflow-x:auto;min-height:calc(var(--lh) + 16px)}
+.ls{display:block;min-width:max-content;font:inherit}
+.l{position:relative;padding:0 12px}
+.l.chg{background:var(--chg);box-shadow:inset 3px 0 var(--ok)}
+.cc,.pt{position:absolute;top:5px;right:6px;height:22px;padding:0 8px;font-size:11px;background:var(--panel);opacity:0}
+.src:hover .cc,.cell.md:hover>.cc,.cc:focus-visible{opacity:1}
+.cell.md{position:relative}
+.cell.md>.cc{top:0;right:0;font-family:inherit;line-height:1.5}
+.pt{display:none;left:8px;right:auto;top:2px;font-family:inherit;line-height:1.5}
+body.admin .cell.md>.pt{display:block}
+body.admin .cell.md:hover>.pt,.pt:focus-visible{opacity:1}
+@media (hover:none){.cc,.pt{opacity:1}}
+.out{padding:6px 12px;overflow:auto;max-height:420px}
+pre.out,pre.plain{white-space:pre-wrap;word-break:break-word}
+.out.err{color:var(--bad)}
+.out img{max-width:100%;height:auto;background:#fff;border-radius:4px}
+.cell.md{padding-left:60px;font-size:calc(var(--fs) + 1px);line-height:1.7}
+.cell.md.doc{padding-left:8px}
+.cell.md h1,.cell.md h2,.cell.md h3,.cell.md h4{margin:.9em 0 .4em;line-height:1.3}
+.cell.md p,.cell.md ul,.cell.md ol{margin:.4em 0}
+.cell.md code,.out code{font-family:var(--mono);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:.92em}
+.cell.md pre,.out pre{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 12px;overflow-x:auto;line-height:1.55}
+.cell.md pre code,.out pre code{border:0;padding:0;background:none}
+.cell.md img{max-width:100%;height:auto}
+.cell.md a{color:var(--acc)}
+.cell.md blockquote{margin:.4em 0;padding-left:12px;border-left:3px solid var(--line);color:var(--mut)}
+.katex-display{overflow-x:auto;overflow-y:hidden;padding:2px 0}
+#nb table{border-collapse:collapse;font-size:12.5px;margin:.4em 0}
+#nb th,#nb td{padding:4px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+#nb th{background:var(--panel)}
+#pop{position:fixed;z-index:30;display:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 28px #0007;padding:6px;min-width:190px;max-height:70vh;overflow:auto}
+.ph{padding:4px 10px 6px;font-size:11px;color:var(--mut);letter-spacing:.04em;max-width:280px;white-space:normal}
+.mi{display:flex;align-items:center;gap:10px;padding:6px 10px;border-radius:6px;cursor:pointer;white-space:nowrap;color:var(--fg);text-decoration:none}
+.mi:hover{background:var(--hover)}
+.mi.on{color:var(--acc)}
+.mi.plain{cursor:default}
+.mi span{flex:1}
+.mi i{font-style:normal;color:var(--mut);font-size:11px}
+.mi .ck{width:14px;color:var(--acc)}
+.mi button{height:22px;padding:0 8px;font-size:11px}
+.fsrow{display:flex;align-items:center;gap:6px;padding:4px 10px 8px}
+.fsrow span{flex:1}
+.fsrow b{min-width:26px;text-align:center;font-weight:400;color:var(--mut)}
+.modal{position:fixed;inset:0;z-index:40;display:none;align-items:center;justify-content:center;background:#000a;padding:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px;max-width:min(92vw,460px);width:100%;text-align:center}
+.card h2{margin:0 0 4px;font-size:16px}
+.card p{margin:0 0 14px;color:var(--mut)}
+.card input{height:36px;padding:0 12px;margin-bottom:14px;text-align:center;font-size:15px}
+.card .btns{display:flex;gap:8px;justify-content:center}
+#jurl{font-family:var(--mono);font-size:clamp(16px,4.6vw,24px);font-weight:600;word-break:break-all;user-select:all;margin-bottom:16px}
+#qr{margin:0 auto 16px;width:min(70vw,300px)}
+#qr svg{display:block;width:100%;height:auto;border-radius:8px}
+#shade{display:none}
+@media (max-width:760px){
+  aside{position:absolute;z-index:10;top:0;bottom:0;left:0;width:86%;box-shadow:0 0 40px #000a}
+  #grip{display:none}
+  body:not(.noside) #shade{display:block;position:fixed;inset:0;z-index:9;background:#0008}
+  header{overflow-x:auto;scrollbar-width:none}
+  .hidesm,.dirp{display:none}
+  #nb{padding:12px 10px 80px}.cnt{display:none}.cell.md{padding-left:8px}
+}
+</style></head><body>
+<aside>
+  <div class="brand"><span class="dot" id="dot"></span><span class="name" id="root">Live Code</span><span class="conn" id="conn"></span></div>
+  <div class="search"><input id="q" placeholder="파일·내용 검색  (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="파일·내용 검색"><b id="qx">✕</b></div>
+  <div id="nav"></div>
+  <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button></div>
+</aside>
+<div id="grip" title="끌어서 폭 조절"></div>
+<div id="shade"></div>
+<main>
+  <header>
+    <button class="icon" id="side" title="파일 목록 열기/닫기" aria-label="파일 목록 열기/닫기">☰</button>
+    <div id="crumb">파일을 고르세요</div>
+    <span id="pchip" title="강사가 공유를 잠시 멈췄습니다. 다시 시작하면 그동안 바뀐 내용이 한꺼번에 보입니다">일시정지됨</span>
+    <button id="when" title="저장 이력 보기"></button>
+    <button id="mdp" style="display:none" title="마크다운을 문서처럼 보기">미리보기</button>
+    <button id="pause" title="학생 화면을 지금 상태로 멈춰 둡니다">일시정지</button>
+    <button id="follow" class="on" title="강사가 저장한 파일과 바뀐 자리로 자동 이동">강사 따라가기</button>
+    <button id="view" title="글자 크기, 줄바꿈, 화면 밝기">보기</button>
+    <button id="copy">복사</button>
+    <button id="dl" class="hidesm" title="파일이나 폴더 전체를 내려받기">내려받기</button>
+  </header>
+  <div id="banner"><span id="bantext"></span><button id="latest">최신 보기</button></div>
+  <div class="codebox">
+    <div id="scroll"><div id="code"></div><div id="nb"></div></div>
+    <button id="pill"></button>
+  </div>
+</main>
+<div id="pop"></div>
+<div class="modal" id="modal"><div class="card"><h2>이 주소로 접속하세요</h2><p id="jsub"></p><div id="qr"></div><div id="jurl"></div><button id="jclose">닫기</button></div></div>
+<div class="modal" id="nmodal"><div class="card"><h2>이름을 알려 주세요</h2><p>강사 화면의 접속 목록에 표시됩니다</p><input id="nin" maxlength="30" autocomplete="name" aria-label="이름"><div class="btns"><button id="nok" class="on">확인</button><button id="nskip">건너뛰기</button></div></div></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const enc=encodeURIComponent;
+const store={get(k,d){try{return localStorage.getItem(k)??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+const flag=(k,d)=>store.get(k,d?'1':'0')==='1';
+const LANG={yml:'yaml',htm:'html',txt:null,log:null,csv:null,env:null};
+let S={files:[],dirs:[],last:null,viewers:0,join:'',paused:false,point:null},mt={},cur=null,curV=null,doc=null,mode='text',recent={},follow=true,
+    fs=+store.get('fs',14)||14,sw=+store.get('sw',280)||280,wrap=flag('wrap',0),showChg=flag('chg',1),mdPrev=flag('mdp',0),
+    q='',hits=null,qTimer=0,qSeq=0,pillPath=null,pillPoint=false,started=false,copySrc='',loadSeq=0,srcOnce=false,popFor=null,closed,
+    isAdmin=false,myName=store.get('name',null),es=null;
+try{closed=new Set(JSON.parse(store.get('closed','[]')))}catch(e){closed=new Set()}
+let cid=store.get('cid','');if(!cid){cid=Math.random().toString(36).slice(2)+Date.now().toString(36);store.set('cid',cid)}
+// 강사용 주소(#admin=...)로 들어오면 값을 기억해 두고 주소창에서는 지운다
+const hm=/[#&]admin=([^&]+)/.exec(location.hash);
+if(hm){store.set('adm',hm[1]);try{history.replaceState(null,'',location.pathname)}catch(e){}}
+addEventListener('hashchange',()=>{if(/[#&]admin=/.test(location.hash))location.reload()});   // 이미 열린 탭에 강사용 주소를 넣은 경우
+const adm=store.get('adm',''),ah=()=>adm?{'X-Admin':adm}:{};
+const post=(url,body)=>fetch(url,{method:'POST',headers:{...ah(),'Content-Type':'application/json'},body:JSON.stringify(body)}).catch(()=>{});
+const libs={};
+function lib(u){return libs[u]||(libs[u]=new Promise(res=>{const s=document.createElement('script');s.src='/lib/'+u;s.onload=()=>res(true);s.onerror=()=>res(false);document.head.appendChild(s)}))}
+const mdLibs=()=>{lib('turndown/7.2.0/turndown.min.js');return Promise.all([lib('marked/12.0.2/marked.min.js'),lib('dompurify/3.1.6/purify.min.js')])};
+function mathLib(){
+  if(!libs.katexcss){libs.katexcss=1;const l=document.createElement('link');l.rel='stylesheet';l.href='/lib/KaTeX/0.16.9/katex.min.css';document.head.appendChild(l)}
+  return lib('KaTeX/0.16.9/katex.min.js');
+}
+const clean=h=>DOMPurify.sanitize(h,{FORBID_TAGS:['style','form','input','button']});
+const blobUrl=h=>'/api/blob?h='+h+'&path='+enc(cur);
+function fmt(ms,full){
+  const d=new Date(ms),t=d.toLocaleTimeString('ko-KR');
+  return full||d.toDateString()!==new Date().toDateString()?d.toLocaleDateString('ko-KR',{month:'numeric',day:'numeric'})+' '+t:t;
+}
+
+function setFs(n){fs=Math.min(28,Math.max(10,n));const r=document.documentElement.style;r.setProperty('--fs',fs+'px');r.setProperty('--lh',Math.round(fs*1.55)+'px');store.set('fs',fs)}
+function setSw(n){sw=Math.min(Math.max(180,n),Math.max(240,innerWidth*.6));document.documentElement.style.setProperty('--sw',sw+'px')}
+function setTheme(t){document.documentElement.dataset.theme=t;$('hl-dark').disabled=t==='light';$('hl-light').disabled=t!=='light';store.set('theme',t)}
+function setWrap(v){wrap=v;$('code').classList.toggle('wrap',v);store.set('wrap',v?'1':'0')}
+function setFollow(v){follow=v;$('follow').classList.toggle('on',v);if(v)hidePill()}
+function hidePill(){$('pill').style.display='none';pillPath=null;pillPoint=false}
+function showPill(path,text,pt){pillPath=path;pillPoint=!!pt;$('pill').textContent=text;$('pill').style.display='block'}
+function saveClosed(){store.set('closed',JSON.stringify([...closed].slice(0,500)))}
+
+function pop(btn,html,onclick){
+  const p=$('pop');p.innerHTML=html;p.style.display='block';popFor=btn;p.onclick=onclick;
+  const r=btn.getBoundingClientRect();
+  p.style.top=Math.min(r.bottom+6,innerHeight-p.offsetHeight-8)+'px';
+  p.style.left=Math.max(8,Math.min(r.left,innerWidth-p.offsetWidth-8))+'px';
+}
+function closePop(){$('pop').style.display='none';popFor=null}
+const toggled=btn=>{if(popFor===btn){closePop();return true}return false};
+
+function tree(){
+  const root={d:{},f:[]};
+  const dir=p=>{let n=root;if(p)for(const s of p.split('/'))n=n.d[s]||(n.d[s]={d:{},f:[]});return n};
+  S.dirs.forEach(dir);
+  S.files.forEach(([p])=>{const i=p.lastIndexOf('/');dir(i<0?'':p.slice(0,i)).f.push(p)});
+  return root;
+}
+function isNew(p){return recent[p]&&Date.now()-recent[p]<300000}
+function renderConn(){
+  $('root').textContent=S.root||'Live Code';
+  $('conn').textContent=S.paused?'일시정지됨':S.files.length+'개 파일';
+  $('viewers').textContent=S.viewers?'접속 '+S.viewers+'명':'';
+  document.body.classList.toggle('paused',!!S.paused);
+  $('pause').textContent=S.paused?'공유 재개':'일시정지';
+  $('me').style.display=isAdmin?'none':'';$('me').textContent=myName||'이름 입력';
+  if($('modal').style.display==='flex')$('jsub').textContent=S.viewers?'지금 '+S.viewers+'명 접속 중':'';
+}
+function renderNav(){
+  const nav=$('nav');
+  if(q){return renderResults()}
+  if(!S.files.length&&!S.dirs.length){nav.innerHTML='<div class="empty">아직 파일이 없습니다</div>';return}
+  const out=[],fresh=Object.keys(recent).filter(isNew);
+  const cmp=(a,b)=>a.localeCompare(b,'ko',{numeric:true});
+  (function walk(n,prefix,depth){
+    Object.keys(n.d).sort(cmp).forEach(name=>{
+      const path=prefix+name,shut=closed.has(path);
+      out.push(`<div class="row dir" data-d="${esc(path)}" style="padding-left:${8+depth*14}px"><span class="car">${shut?'▸':'▾'}</span><span class="nm">${esc(name)}</span>${shut&&fresh.some(p=>p.startsWith(path+'/'))?'<span class="new"></span>':''}</div>`);
+      if(!shut)walk(n.d[name],path+'/',depth+1);
+    });
+    n.f.sort(cmp).forEach(p=>{
+      out.push(`<div class="row${p===cur?' on':''}" data-p="${esc(p)}" title="${esc(p)}" style="padding-left:${8+depth*14}px"><span class="car"></span><span class="nm">${esc(p.slice(prefix.length))}</span>${isNew(p)?'<span class="new"></span>':''}</div>`);
+    });
+  })(tree(),'',0);
+  nav.innerHTML=out.join('');
+}
+function hl(text,term){
+  const i=text.toLowerCase().indexOf(term.toLowerCase());
+  return i<0?esc(text):esc(text.slice(0,i))+'<mark>'+esc(text.slice(i,i+term.length))+'</mark>'+esc(text.slice(i+term.length));
+}
+function renderResults(){
+  const out=[],names=S.files.map(f=>f[0]).filter(p=>p.toLowerCase().includes(q.toLowerCase())).slice(0,50);
+  out.push(`<div class="sec">파일 이름 ${names.length}</div>`);
+  names.forEach(p=>out.push(`<div class="row${p===cur?' on':''}" data-p="${esc(p)}" title="${esc(p)}" style="padding-left:12px"><span class="nm">${hl(p,q)}</span></div>`));
+  if(q.length<2)out.push('<div class="empty">내용 검색은 두 글자부터</div>');
+  else if(!hits)out.push('<div class="empty">검색 중…</div>');
+  else{
+    out.push(`<div class="sec">내용 ${hits.hits.length}${hits.more?'+':''}</div>`);
+    let last=null;
+    hits.hits.forEach(h=>{
+      if(h.path!==last){out.push(`<div class="hitf">${esc(h.path)}</div>`);last=h.path}
+      out.push(`<div class="hit" data-p="${esc(h.path)}" data-l="${h.line}"><i>${h.cell?'#':''}${h.line}</i><span>${hl(h.text,q)}</span></div>`);
+    });
+    if(!hits.hits.length)out.push('<div class="empty">일치하는 내용이 없습니다</div>');
+  }
+  $('nav').innerHTML=out.join('');
+}
+function runSearch(){
+  q=$('q').value.trim();$('qx').style.display=q?'block':'none';hits=null;clearTimeout(qTimer);renderNav();
+  if(q.length<2)return;
+  const seq=++qSeq,term=q;
+  qTimer=setTimeout(async()=>{
+    try{const r=await (await fetch('/api/search?q='+enc(term))).json();if(seq===qSeq){hits=r;renderNav()}}catch(e){}
+  },200);
+}
+
+// 강조된 HTML을 줄 단위로 나눈다. 여러 줄에 걸친 span은 줄마다 다시 열고 닫는다
+function splitHl(html){
+  const out=[],open=[],re=/<span[^>]*>|<\/span>/g;
+  for(const line of html.split('\n')){
+    const pre=open.join('');let m;
+    re.lastIndex=0;
+    while((m=re.exec(line)))m[0][1]==='/'?open.pop():open.push(m[0]);
+    out.push(pre+line+'</span>'.repeat(open.length));
+  }
+  return out;
+}
+function hlLines(text,lang){
+  if(lang&&text.length<200000&&window.hljs&&hljs.getLanguage(lang)){try{return splitHl(hljs.highlight(text,{language:lang}).value)}catch(e){}}
+  return text.split('\n').map(esc);
+}
+function paintText(d){
+  const t=d.text,ext=cur.includes('.')?cur.split('.').pop().toLowerCase():'';
+  const c=$('code'),lines=hlLines(t,ext in LANG?LANG[ext]:ext);
+  if(lines.length>1&&t.endsWith('\n'))lines.pop();
+  const n=lines.length,cls=new Array(n+1).fill('');
+  if(showChg){
+    (d.chg||[]).forEach(([a,b])=>{for(let i=a;i<=b&&i<=n;i++)cls[i]+=' chg'});
+    (d.del||[]).forEach(i=>{if(i<=n)cls[i]+=' del';else cls[n]+=' delb'});
+  }
+  c.classList.remove('diff');c.style.setProperty('--gd',String(n).length);
+  c.innerHTML=lines.map((l,i)=>`<div class="ln${cls[i+1]}" data-n="${i+1}">${l||'\n'}</div>`).join('');   // 빈 줄도 드래그 복사에 남게
+}
+// 두 저장본 비교: 지워진 줄은 빨강, 새로 생긴 줄은 초록, 같은 부분은 접어 둔다
+function paintDiff(d){
+  const c=$('code');let max=1;
+  d.rows.forEach(r=>{max=Math.max(max,r[1]||0,r[2]||0)});
+  c.classList.add('diff');c.style.setProperty('--gd',d.nb?1:String(max).length);
+  if(!d.rows.length){c.innerHTML='<div class="empty">두 저장본의 내용이 같습니다</div>';return}
+  c.innerHTML=d.rows.map(([t,a,b,s])=>t==='@'?`<div class="ln gap" data-n="">⋯ 같은 줄 ${s}개</div>`:
+    `<div class="ln${t==='+'?' add':t==='-'?' rem':''}" data-n="${d.nb?(t===' '?'':t):(t==='-'?a:b)}">${esc(s)||'\n'}</div>`).join('');
+}
+function outputs(os){
+  const h=[],pure=window.DOMPurify;
+  os.forEach(o=>{
+    if(o.k==='s')h.push(`<pre class="out${o.e?' err':''}">${esc(o.x)}</pre>`);
+    else if(o.k==='e')h.push(`<pre class="out err">${esc(o.x)}</pre>`);
+    else if(o.k==='i')h.push(`<div class="out"><img loading="lazy" alt="출력 이미지" src="${blobUrl(o.h)}"${o.w?` width="${+o.w}" height="${+o.ht}"`:''}></div>`);
+    else if(o.k==='h'&&pure)h.push(`<div class="out">${clean(o.x)}</div>`);
+    else if(o.k==='m'){const m=mdHtml(o.x);h.push(m===null?`<pre class="out">${esc(o.x)}</pre>`:`<div class="out">${m}</div>`)}
+    else if(o.k==='h'){if(o.p)h.push(`<pre class="out">${esc(o.p)}</pre>`)}
+    else h.push(`<pre class="out">${esc(o.x)}</pre>`);
+  });
+  return h.join('');
+}
+// 수식: $...$, $$...$$, \(...\), \[...\], \begin{}...\end{}. 코드 안의 것은 건드리지 않는다
+const MATH_RE=/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|(\\begin\{([a-zA-Z]+\*?)\}[\s\S]+?\\end\{\4\})|\\\(([\s\S]+?)\\\)|\$(?!\s)((?:\\.|[^$\\\n])*?[^\s$\\])\$(?!\d)/g;
+const hasMath=s=>/\$|\\\(|\\\[|\\begin\{/.test(s);
+function texHtml(tex,disp){
+  if(window.katex){try{return katex.renderToString(tex,{displayMode:disp,throwOnError:false})}catch(e){}}
+  return esc(disp?'$$'+tex+'$$':'$'+tex+'$');
+}
+function mdHtml(s){
+  if(!(window.marked&&window.DOMPurify))return null;
+  const math=[];
+  const src=s.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)/).map((part,i)=>i%2?part:part.replace(MATH_RE,(m,d1,d2,env,_n,i1,i2)=>{
+    const disp=d1!=null||d2!=null||env!=null;
+    math.push([env!=null?env:(d1??d2??i1??i2),disp]);
+    return (disp?'\n\n':'')+''+(math.length-1)+''+(disp?'\n\n':'');
+  })).join('');
+  let h;try{h=clean(marked.parse(src))}catch(e){return null}
+  return math.length?h.replace(/(\d+)/g,(m,i)=>texHtml(...math[+i])):h;
+}
+// 그려진 뒤 손보는 것: 링크는 새 탭으로, ```python 같은 코드 블록은 언어에 맞게 색칠
+function polish(el){
+  el.querySelectorAll('a[href]').forEach(a=>{a.target='_blank';a.rel='noopener noreferrer'});
+  if(!window.hljs)return;
+  el.querySelectorAll('pre code[class*="language-"]').forEach(c=>{
+    const lang=(/language-([\w+#-]+)/.exec(c.className)||[])[1];
+    if(lang&&hljs.getLanguage(lang)){try{c.innerHTML=hljs.highlight(c.textContent,{language:lang}).value}catch(e){}}
+  });
+}
+// 그려진 마크다운을 드래그하면 #, ** 같은 문법이 빠진다. 원문을 그대로 복사하는 버튼을 단다
+function srcBtn(el,s){
+  if(!s.trim())return;
+  const b=document.createElement('button');b.className='cc';b.textContent='원문 복사';b.title='마크다운 문법 그대로 복사';
+  const p=document.createElement('button');p.className='pt';p.textContent='여기';p.title='학생 화면을 이 셀로 옮기고 강조합니다';
+  el._src=s;el.append(b,p);
+}
+function makeCell(c,lang){
+  const el=document.createElement('div');el.dataset.h=c.h;
+  if(c.t==='md'){
+    let s=c.s;
+    if(c.a)s=s.replace(/attachment:([^\s)"'>]+)/g,(m,n)=>{let k=n;try{k=decodeURIComponent(n)}catch(e){}return c.a[k]?blobUrl(c.a[k]):m});
+    const h=mdHtml(s);
+    el._base='cell md';el.innerHTML=h===null?'<pre class="plain">'+esc(c.s)+'</pre>':h;polish(el);srcBtn(el,c.s);
+  }else if(c.t==='code'){
+    el._base='cell code';el._src=c.s;
+    el.innerHTML=`<div class="cnt" title="${c.n==null?'':'실행 순서 '+c.n}">[${c.n==null?' ':c.n}]</div><div class="cbody"><div class="src"><button class="cc">복사</button><pre><code class="ls">${hlLines(c.s,lang).map(l=>`<div class="l">${l}\n</div>`).join('')}</code></pre></div>${outputs(c.o||[])}</div>`;
+    polish(el);
+  }else{el._base='cell md';el.innerHTML='<pre class="plain">'+esc(c.s)+'</pre>';srcBtn(el,c.s)}
+  return el;
+}
+// 셀 안에서 바뀐 줄 표시. 셀을 다시 그리지 않고 줄의 표시만 바꾼다
+function markLines(el,c){
+  const ls=el.querySelector('.ls');if(!ls)return;
+  const key=showChg&&c.cl?JSON.stringify([c.cl,c.cd]):'';
+  if((el._lk||'')===key)return;
+  el._lk=key;
+  for(const x of ls.children)x.className='l';
+  if(!key)return;
+  c.cl.forEach(([a,b])=>{for(let i=a;i<=b;i++)if(ls.children[i-1])ls.children[i-1].classList.add('chg')});
+  (c.cd||[]).forEach(i=>{const x=ls.children[i-1];if(x)x.classList.add('del');else if(ls.lastElementChild)ls.lastElementChild.classList.add('delb')});
+}
+// 내용이 그대로인 셀은 화면에 있던 것을 다시 쓴다. 바뀐 셀만 새로 그린다
+function renderNb(d){
+  const nb=$('nb'),pool=new Map();
+  for(const el of nb.children){const h=el.dataset.h;if(h){if(!pool.has(h))pool.set(h,[]);pool.get(h).push(el)}}
+  const els=d.cells.map((c,i)=>{
+    const same=pool.get(c.h),el=(same&&same.shift())||makeCell(c,d.lang);
+    el.dataset.c=i+1;el.className=el._base+(showChg&&c.c?(c.c===1&&c.cl?' chgl':' chg'+c.c):'');
+    markLines(el,c);
+    return el;
+  });
+  if(!els.length){nb.innerHTML='<div class="empty">빈 노트북입니다</div>';return}
+  let ref=nb.firstChild;
+  for(const el of els){if(el===ref)ref=ref.nextSibling;else nb.insertBefore(el,ref)}
+  while(ref){const n=ref.nextSibling;ref.remove();ref=n}
+}
+function renderMd(d){
+  const el=document.createElement('div'),h=mdHtml(d.text);
+  el.className='cell md doc';el._base='cell md';el._src=d.text;el.innerHTML=h===null?'<pre class="plain">'+esc(d.text)+'</pre>':h;polish(el);
+  $('nb').replaceChildren(el);
+}
+// 그려진 마크다운을 드래그해 복사하면 문법을 되살려 클립보드에 넣는다.
+// 셀을 통째로 골랐으면 원문 그대로, 일부만 골랐으면 고른 부분을 마크다운으로 되돌린다
+let tdSvc=null;
+function turndown(){
+  if(tdSvc||!window.TurndownService)return tdSvc;
+  tdSvc=new TurndownService({headingStyle:'atx',codeBlockStyle:'fenced',bulletListMarker:'-',emDelimiter:'*',hr:'---'});
+  tdSvc.addRule('li',{filter:'li',replacement:(c,node,o)=>{      // 기본 규칙은 "-   항목"처럼 칸을 넓게 띄운다
+    const ol=node.parentNode.nodeName==='OL',i=[].indexOf.call(node.parentNode.children,node);
+    const pre=ol?(+(node.parentNode.getAttribute('start')||1)+i)+'. ':o.bulletListMarker+' ';
+    c=c.replace(/^\n+/,'').replace(/\n+$/,'\n').replace(/\n/gm,'\n'+' '.repeat(pre.length));
+    return pre+c+(node.nextSibling&&!/\n$/.test(c)?'\n':'');
+  }});
+  tdSvc.addRule('math',{filter:n=>n.nodeName==='SPAN'&&n.classList.contains('katex'),replacement:(c,n)=>{   // 수식은 TeX 원문으로
+    const a=n.querySelector('annotation'),tex=a?a.textContent:'';
+    return n.parentNode&&n.parentNode.classList&&n.parentNode.classList.contains('katex-display')?'\n\n$$'+tex+'$$\n\n':'$'+tex+'$';
+  }});
+  tdSvc.addRule('del',{filter:['del','s'],replacement:c=>'~~'+c+'~~'});
+  tdSvc.addRule('table',{filter:'table',replacement:(c,node)=>{
+    const rows=[...node.querySelectorAll('tr')].map(tr=>[...tr.children].map(x=>x.textContent.trim().replace(/\|/g,'\\|').replace(/\s*\n\s*/g,' ')));
+    if(!rows.length)return '';
+    const line=r=>'| '+r.join(' | ')+' |';
+    return '\n\n'+[line(rows[0]),line(rows[0].map(()=>'---')),...rows.slice(1).map(line)].join('\n')+'\n\n';
+  }});
+  return tdSvc;
+}
+function bare(node){const c=node.cloneNode(true);c.querySelectorAll('.cc,.pt,.cnt').forEach(x=>x.remove());return c}
+function copyAsSource(e){
+  const sel=getSelection();
+  if(!sel.rangeCount||sel.isCollapsed)return;
+  const range=sel.getRangeAt(0),cells=[...$('nb').children].filter(el=>el._base&&sel.containsNode(el,true));
+  if(!cells.some(el=>el._base==='cell md'))return;
+  const td=turndown();
+  const parts=cells.map(el=>{
+    const r=document.createRange();r.selectNodeContents(el);
+    if(range.compareBoundaryPoints(Range.START_TO_START,r)>0)r.setStart(range.startContainer,range.startOffset);
+    if(range.compareBoundaryPoints(Range.END_TO_END,r)<0)r.setEnd(range.endContainer,range.endOffset);
+    const div=document.createElement('div');div.appendChild(r.cloneContents());
+    const part=bare(div);
+    if(el._base==='cell md'){
+      if(el._src&&part.textContent.trim()===bare(el).textContent.trim())return el._src;
+      if(!td||part.querySelector('pre.plain'))return part.textContent;
+      try{return td.turndown(part)}catch(err){return part.textContent}
+    }
+    const blocks=[...part.querySelectorAll('.src pre,.out')];
+    return blocks.length?blocks.map(b=>b.textContent.replace(/\s+$/,'')).join('\n'):part.textContent;
+  }).map(s=>s.replace(/\s+$/,'')).filter(Boolean);
+  if(!parts.length)return;
+  e.clipboardData.setData('text/plain',parts.join('\n\n'));e.preventDefault();
+}
+function needsMath(d,isMd){
+  if(d.kind==='nb')return d.cells.some(c=>(c.t==='md'&&hasMath(c.s))||(c.o||[]).some(o=>o.k==='m'));
+  return isMd&&hasMath(d.text);
+}
+async function render(){
+  const d=doc,isMd=d.kind==='text'&&/\.(md|markdown)$/i.test(cur);
+  $('mdp').style.display=isMd?'':'none';$('mdp').classList.toggle('on',mdPrev);
+  if(d.kind==='nb'||(isMd&&mdPrev&&!srcOnce)){
+    await Promise.all([mdLibs(),needsMath(d,isMd)?mathLib():0]);
+    if(d!==doc)return;
+    mode='nb';$('code').style.display='none';$('nb').style.display='block';
+    if(d.kind==='nb'){renderNb(d);copySrc=d.cells.filter(c=>c.t==='code').map(c=>c.s).join('\n\n')}
+    else{renderMd(d);copySrc=d.text}
+  }else{
+    mode=d.kind==='diff'?'diff':'text';$('nb').style.display='none';$('code').style.display='block';
+    if(d.kind==='diff'){paintDiff(d);copySrc=''}else{paintText(d);copySrc=d.text}
+  }
+  $('banner').style.display=curV?'flex':'none';
+  if(d.kind==='diff')$('bantext').textContent=fmt(d.a)+' 저장본과 최신을 비교하는 중입니다. 빨강은 지워진 줄, 초록은 새로 생긴 줄입니다.';
+  else if(curV)$('bantext').textContent=fmt(d.ts)+' 저장본을 보는 중입니다. 바로 앞 저장본과 달라진 곳이 표시됩니다.';
+  applyPoint();
+}
+function crumb(){
+  const path=cur,i=path.lastIndexOf('/');
+  $('crumb').innerHTML=(i<0?'':'<span class="dirp">'+esc(path.slice(0,i+1)).replace(/\//g,' / ')+'</span>')+'<b>'+esc(path.slice(i+1))+'</b>';
+  $('crumb').title=path;
+  $('when').style.display='inline-block';$('when').textContent=fmt(doc.ts)+' 저장 ▾';
+  document.title=path.slice(i+1)+' · Live Code';
+}
+function target(n){
+  if(!n||mode==='diff')return null;
+  return mode==='nb'?$('nb').querySelector('[data-c="'+n+'"]'):$('code').children[n-1];
+}
+function topOf(el){const sc=$('scroll');return el.getBoundingClientRect().top-sc.getBoundingClientRect().top+sc.scrollTop}
+function jump(line){
+  const el=target(line);if(!el)return;
+  el.classList.add(mode==='nb'?'flash':'hit');
+  $('scroll').scrollTop=Math.max(0,topOf(el)-$('scroll').clientHeight/3);
+}
+// 강사가 방금 고친 자리가 화면 밖이면 그리로 옮긴다
+function reveal(){
+  const sc=$('scroll');
+  const el=target(doc.at)||(mode==='nb'?$('nb').querySelector('.chg1,.chgl,.chg2'):$('code').querySelector('.chg,.del,.delb'));
+  if(!el)return;
+  const r=el.getBoundingClientRect(),s=sc.getBoundingClientRect();
+  if(r.top>=s.top&&r.top<=s.bottom-80)return;
+  sc.scrollTop=Math.max(0,topOf(el)-sc.clientHeight/4);
+}
+// "여기 보세요": 강사가 가리킨 줄이나 셀에 표시를 한다
+function applyPoint(){
+  document.querySelectorAll('.point').forEach(x=>x.classList.remove('point'));
+  const p=S.point;
+  if(!p||p.path!==cur||curV||!doc)return null;
+  if((doc.kind==='nb')!==(mode==='nb'))return null;     // 마크다운 미리보기에서는 줄을 짚을 수 없다
+  const el=target(p.n);
+  if(el)el.classList.add('point');
+  return el;
+}
+function sendPoint(n){
+  if(!isAdmin||!cur||curV||!n)return;
+  const same=S.point&&S.point.path===cur&&S.point.n===n;
+  post('/api/point',same?{}:{path:cur,n});
+}
+async function load(path,o={}){
+  const seq=++loadSeq,v=o.v||null;
+  let d;
+  try{
+    const r=await fetch(o.diff?'/api/diff?path='+enc(path)+'&a='+o.diff:'/api/doc?path='+enc(path)+(v?'&v='+v:''));
+    if(!r.ok)return;d=await r.json();
+  }catch(e){return}
+  if(seq!==loadSeq)return;
+  const sc=$('scroll'),key=o.diff?'d'+o.diff:v,y=sc.scrollTop,same=path===cur&&key===curV;
+  cur=path;curV=key;doc=d;srcOnce=!!o.line||!!o.point;
+  await render();
+  if(seq!==loadSeq)return;
+  crumb();
+  if(o.line)jump(o.line);
+  else if(o.point){const el=applyPoint();if(el)sc.scrollTop=Math.max(0,topOf(el)-sc.clientHeight/3)}
+  else{sc.scrollTop=o.keep&&same?y:0;if(o.reveal)reveal()}
+  if(!o.keep){let p='';path.split('/').slice(0,-1).forEach(s=>{p+=(p?'/':'')+s;closed.delete(p)});saveClosed()}
+  if(pillPath===path&&!key)hidePill();
+  renderNav();
+}
+async function getState(){
+  const keep={viewers:S.viewers,paused:S.paused,point:S.point};
+  S=Object.assign(await (await fetch('/api/state')).json(),started?keep:{});
+  mt={};S.files.forEach(([p,m])=>mt[p]=m);
+}
+function clearView(){
+  loadSeq++;cur=null;curV=null;doc=null;copySrc='';mode='text';
+  $('nb').replaceChildren();$('nb').style.display='none';$('code').style.display='block';$('code').innerHTML='';
+  $('crumb').textContent='파일을 고르세요';$('when').style.display='none';$('mdp').style.display='none';$('banner').style.display='none';
+  document.title='Live Code';
+}
+async function onFiles(d){
+  $('dot').classList.remove('off');
+  const now=Date.now(),ch=d.changed||[];
+  if(d.init||d.structure||!started){try{await getState()}catch(e){return}}
+  ch.forEach(([p,m])=>{recent[p]=now;if(p in mt)mt[p]=m});
+  if(d.last)S.last=d.last;
+  renderConn();
+  if(cur&&!(cur in mt))clearView();
+  if(!started){started=true;const first=S.last||(S.files[0]&&S.files[0][0]);if(first)return load(first,{reveal:true});return renderNav()}
+  if(d.init){if(cur&&!curV&&doc&&mt[cur]!==doc.mt)return load(cur,{keep:true});return renderNav()}
+  if(!ch.length)return renderNav();
+  if(follow&&d.last)return load(d.last,{keep:true,reveal:true});
+  if(d.last&&(d.last!==cur||curV))showPill(d.last,'강사가 수정 중: '+d.last+'  →');
+  if(cur&&!curV&&ch.some(c=>c[0]===cur))return load(cur,{keep:true});
+  renderNav();
+}
+async function onPoint(init){
+  const p=S.point;
+  if(!p||init||isAdmin||!started)return applyPoint();
+  if(follow){if(p.path in mt)await load(p.path,{keep:true,point:true})}
+  else{applyPoint();showPill(p.path,'강사가 가리키는 곳 보기  →',true)}
+}
+async function onEvent(d){
+  let pt=false;
+  if(d.viewers!=null)S.viewers=d.viewers;
+  if('paused' in d)S.paused=d.paused;
+  if('point' in d){pt=(d.point&&d.point.id)!==(S.point&&S.point.id);S.point=d.point}
+  renderConn();
+  if(d.v!=null)await onFiles(d);
+  if(pt)await onPoint(!!d.init);
+}
+function connect(){
+  if(es)es.close();
+  es=new EventSource('/events?c='+enc(cid)+'&n='+enc(isAdmin?'(강사 화면)':myName||''));
+  let chain=Promise.resolve();
+  es.onmessage=e=>{const d=JSON.parse(e.data);chain=chain.then(()=>onEvent(d)).catch(()=>{})};
+  es.onerror=()=>{$('dot').classList.add('off');$('conn').textContent='연결 끊김, 재시도 중'};
+}
+async function copyText(t){
+  try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(t);return true}}catch(e){}
+  const ta=document.createElement('textarea');ta.value=t;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();
+  let ok=false;try{ok=document.execCommand('copy')}catch(e){}ta.remove();return ok;
+}
+
+function viewMenu(){
+  const ck=v=>`<span class="ck">${v?'✓':''}</span>`,light=document.documentElement.dataset.theme==='light';
+  pop($('view'),`<div class="fsrow"><span>글자 크기</span><button class="icon" data-a="minus" aria-label="글자 작게">A-</button><b>${fs}</b><button class="icon" data-a="plus" aria-label="글자 크게">A+</button></div>
+<div class="mi" data-a="wrap">${ck(wrap)}<span>긴 줄 줄바꿈</span></div>
+<div class="mi" data-a="chg">${ck(showChg)}<span>바뀐 곳 표시</span></div>
+<div class="mi" data-a="theme">${ck(light)}<span>밝은 화면</span></div>`,e=>{
+    const a=(e.target.closest('[data-a]')||{dataset:{}}).dataset.a;if(!a)return;
+    if(a==='plus')setFs(fs+1);else if(a==='minus')setFs(fs-1);
+    else if(a==='wrap')setWrap(!wrap);
+    else if(a==='theme')setTheme(light?'dark':'light');
+    else if(a==='chg'){showChg=!showChg;store.set('chg',showChg?'1':'0');if(doc)render()}
+    viewMenu();
+  });
+}
+async function histMenu(){
+  const btn=$('when'),path=cur;if(!path||toggled(btn))return;
+  let vs;try{vs=(await (await fetch('/api/history?path='+enc(path))).json()).versions}catch(e){return}
+  if(path!==cur)return;
+  const last=vs.length-1;
+  const items=vs.map((v,i)=>`<div class="mi${(curV?v.v===curV:i===last)?' on':''}" data-v="${i===last?0:v.v}"><span>${esc(fmt(v.ts))}</span><i>${i===last?'최신':i===0?'처음':''}</i>${i===last?'':`<button data-c="${v.v}" title="이 저장본에서 지금까지 달라진 곳 보기">비교</button>`}</div>`).reverse().join('');
+  pop(btn,'<div class="ph">저장 이력</div>'+items+(vs.length<2?'<div class="ph">저장할 때마다 여기에 쌓입니다</div>':''),e=>{
+    const c=e.target.closest('[data-c]'),m=e.target.closest('.mi');if(!m)return;
+    closePop();setFollow(false);
+    if(c)return load(path,{diff:+c.dataset.c});
+    load(path,{v:+m.dataset.v||null,keep:true});
+  });
+}
+async function viewerMenu(){
+  if(!isAdmin||toggled($('viewers')))return;
+  let vs;try{vs=(await (await fetch('/api/viewers',{headers:ah()})).json()).viewers}catch(e){return}
+  pop($('viewers'),'<div class="ph">접속 중 '+vs.length+'명</div>'+vs.map(v=>`<div class="mi plain"><span>${esc(v.name||'이름 없음')}</span><i>${esc(v.ip)} · ${esc(fmt(v.since))}</i></div>`).join(''),()=>{});
+}
+async function joinModal(){
+  const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname),url=local&&S.join?S.join:location.origin;
+  $('jurl').textContent=url;$('qr').innerHTML='';$('modal').style.display='flex';renderConn();
+  if(!(await lib('qrcode-generator/1.4.4/qrcode.min.js'))||!window.qrcode)return;
+  const qr=qrcode(0,'M');qr.addData(url);qr.make();
+  const n=qr.getModuleCount();let p='';
+  for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(qr.isDark(r,c))p+=`M${c+4},${r+4}h1v1h-1z`;
+  $('qr').innerHTML=`<svg viewBox="0 0 ${n+8} ${n+8}" shape-rendering="crispEdges" role="img" aria-label="접속 주소 QR 코드"><rect width="100%" height="100%" fill="#fff"/><path d="${p}" fill="#000"/></svg>`;
+}
+function nameModal(){$('nin').value=myName||'';$('nmodal').style.display='flex';$('nin').focus()}
+function setName(v){
+  const was=myName;myName=v.replace(/\s+/g,' ').trim().slice(0,30);store.set('name',myName);
+  $('nmodal').style.display='none';renderConn();
+  if(myName!==(was||''))connect();
+}
+
+$('nav').onclick=e=>{
+  const r=e.target.closest('[data-d],[data-p]');if(!r)return;
+  if(r.dataset.d!==undefined){const d=r.dataset.d;closed.has(d)?closed.delete(d):closed.add(d);saveClosed();return renderNav()}
+  setFollow(false);load(r.dataset.p,{line:+r.dataset.l||0});
+  if(innerWidth<=760)document.body.classList.add('noside');
+};
+$('nb').onclick=async e=>{
+  const p=e.target.closest('.pt,.cnt');
+  if(p&&isAdmin)return sendPoint(+p.closest('.cell').dataset.c);
+  const b=e.target.closest('.cc');if(!b)return;
+  const ok=await copyText(b.closest('.cell')._src||''),was=b._label||(b._label=b.textContent);b.textContent=ok?'복사됨':'실패';setTimeout(()=>b.textContent=was,1200);
+};
+$('code').onclick=e=>{       // 강사 화면에서 줄 번호를 누르면 학생들에게 그 줄을 가리킨다
+  if(!isAdmin||mode!=='text')return;
+  const ln=e.target.closest('.ln');if(!ln)return;
+  const gw=parseFloat(getComputedStyle(ln,'::before').width)||40;
+  if(e.clientX-$('scroll').getBoundingClientRect().left<=gw+4)sendPoint(+ln.dataset.n);
+};
+$('nb').addEventListener('copy',copyAsSource);
+$('q').oninput=runSearch;
+$('qx').onclick=()=>{$('q').value='';runSearch();$('q').focus()};
+$('copy').onclick=async()=>{const ok=await copyText(copySrc);$('copy').textContent=ok?'복사됨':'복사 실패';setTimeout(()=>$('copy').textContent='복사',1200)};
+$('view').onclick=()=>{if(!toggled($('view')))viewMenu()};
+$('when').onclick=histMenu;
+$('viewers').onclick=viewerMenu;
+$('pause').onclick=()=>post('/api/pause',{on:!S.paused});
+$('dl').onclick=()=>{
+  if(toggled($('dl')))return;
+  if(S.paused)return pop($('dl'),'<div class="ph">일시정지 중에는 내려받을 수 없습니다</div>',()=>{});
+  pop($('dl'),(cur?`<a class="mi" href="/api/raw?path=${enc(cur)}" download><span>이 파일</span></a>`:'')+'<a class="mi" href="/api/zip" download><span>폴더 전체 (zip)</span></a>',()=>setTimeout(closePop,0));
+};
+$('mdp').onclick=()=>{mdPrev=!mdPrev;store.set('mdp',mdPrev?'1':'0');srcOnce=false;if(doc)render()};
+$('side').onclick=()=>document.body.classList.toggle('noside');
+$('shade').onclick=()=>document.body.classList.add('noside');
+$('follow').onclick=()=>{setFollow(!follow);if(follow&&S.last&&(S.last!==cur||curV))load(S.last,{reveal:true})};
+$('latest').onclick=()=>{if(cur)load(cur,{keep:true})};
+$('pill').onclick=()=>{const p=pillPath,pt=pillPoint;setFollow(true);if(p)load(p,pt?{point:true}:{reveal:true})};
+$('join').onclick=joinModal;
+$('jclose').onclick=()=>$('modal').style.display='none';
+$('modal').onclick=e=>{if(e.target===$('modal'))$('modal').style.display='none'};
+$('me').onclick=nameModal;
+$('nok').onclick=()=>setName($('nin').value);
+$('nskip').onclick=()=>setName(myName||'');
+$('nin').onkeydown=e=>{if(e.key==='Enter')setName($('nin').value)};
+$('grip').onpointerdown=e=>{
+  e.preventDefault();$('grip').classList.add('drag');
+  const mv=ev=>setSw(ev.clientX);
+  addEventListener('pointermove',mv);
+  addEventListener('pointerup',()=>{removeEventListener('pointermove',mv);$('grip').classList.remove('drag');store.set('sw',Math.round(sw))},{once:true});
+};
+document.addEventListener('pointerdown',e=>{if(popFor&&!e.target.closest('#pop')&&!popFor.contains(e.target))closePop()});
+document.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();document.body.classList.remove('noside');$('q').focus();$('q').select()}
+  else if(e.key==='Escape'){
+    if(popFor)closePop();
+    else if($('modal').style.display==='flex')$('modal').style.display='none';
+    else if(document.activeElement===$('q')){$('q').value='';runSearch();$('q').blur()}
+  }
+});
+setFs(fs);setSw(sw);setWrap(wrap);setTheme(store.get('theme','dark'));
+if(innerWidth<=760)document.body.classList.add('noside');
+(async()=>{
+  if(adm){try{isAdmin=!!(await (await fetch('/api/admin',{headers:ah()})).json()).ok}catch(e){}}
+  document.body.classList.toggle('admin',isAdmin);
+  connect();
+  if(!isAdmin&&myName===null)nameModal();     // 처음 들어온 학생에게만 이름을 묻는다
+})();
+</script></body></html>"""
+
+PAGE_RAW = PAGE.encode("utf-8")
+PAGE_GZ = gzip.compress(PAGE_RAW, 9)
+
+
+def lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+def default_data_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "live_code"
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128     # 학생들이 한꺼번에 접속해도 연결이 거절되지 않게
+
+    def handle_error(self, request, client_address):
+        import sys
+        if isinstance(sys.exc_info()[1], OSError):      # 학생이 탭을 닫은 경우
+            return
+        super().handle_error(request, client_address)
+
+
+def main():
+    global ROOT, JOIN_URL, ADMIN, DATA_DIR, HIST_DIR
+    ap = argparse.ArgumentParser()
+    ap.add_argument("folder")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--data-dir", help="라이브러리와 저장 이력을 둘 곳")
+    ap.add_argument("--no-save", action="store_true", help="저장 이력을 디스크에 남기지 않는다")
+    a = ap.parse_args()
+    ROOT = Path(a.folder).expanduser().resolve()
+    if not ROOT.is_dir():
+        raise SystemExit(f"폴더가 없습니다: {ROOT}")
+    ADMIN = os.environ.get("LIVE_CODE_ADMIN") or secrets.token_urlsafe(9)
+    DATA_DIR = Path(a.data_dir).expanduser().resolve() if a.data_dir else default_data_dir()
+    if not a.no_save:
+        HIST_DIR = DATA_DIR / "history" / sha(str(ROOT), 12)
+        if not load_history():
+            HIST_DIR = None
+    files, dirs = scan()
+    state["files"], state["dirs"] = files, dirs
+    if files:
+        state["last"] = max(files, key=lambda k: files[k][0])
+    try:
+        server = Server(("0.0.0.0", a.port), Handler)
+    except OSError:
+        raise SystemExit(f"{a.port}번 포트를 이미 다른 프로그램이 쓰고 있습니다. --port 8001 처럼 바꿔 실행하세요.")
+    JOIN_URL = f"http://{lan_ip()}:{a.port}"
+    atexit.register(clean_zips, True)
+    threading.Thread(target=warm, args=(dict(files),), daemon=True).start()
+    threading.Thread(target=watcher, daemon=True).start()
+    threading.Thread(target=prefetch, daemon=True).start()
+    print(f"공유 폴더: {ROOT}")
+    print(f"강사용 주소:  http://localhost:{a.port}/#admin={ADMIN}  (일시정지, 여기 보세요)")
+    print(f"학생 접속용:  {JOIN_URL}  (같은 Wi-Fi)")
+    print("저장 이력: " + (str(HIST_DIR) if HIST_DIR else "디스크에 남기지 않음"))
+    print("종료: Ctrl+C", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

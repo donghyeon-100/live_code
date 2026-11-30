@@ -1,0 +1,358 @@
+"""Live Code 자동 테스트. 표준 라이브러리만 쓴다.
+
+실행:
+    uv run --no-project python -m unittest -v test_live_code
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import live_code as lc  # noqa: E402
+
+
+def load_app():
+    loader = importlib.machinery.SourceFileLoader("live_code_app", str(HERE / "live_code_app.pyw"))
+    spec = importlib.util.spec_from_loader("live_code_app", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def notebook(cells):
+    out = []
+    for kind, src, *outs in cells:
+        c = {"cell_type": kind, "metadata": {}, "source": src}
+        if kind == "code":
+            c.update(execution_count=1, outputs=list(outs))
+        out.append(c)
+    return json.dumps({"cells": out, "metadata": {"kernelspec": {"language": "python"}}, "nbformat": 4,
+                       "nbformat_minor": 5}, ensure_ascii=False)
+
+
+class DiffTest(unittest.TestCase):
+    def test_changed_and_inserted_lines(self):
+        self.assertEqual(lc.diff_lines(list("abcd"), list("abXd")), ([[3, 3]], []))
+        self.assertEqual(lc.diff_lines(list("ab"), list("aXYb")), ([[2, 3]], []))
+
+    def test_deleted_lines_point_at_the_next_line(self):
+        self.assertEqual(lc.diff_lines(list("abcd"), list("ad")), ([], [2]))
+        self.assertEqual(lc.diff_lines(list("abc"), list("ab")), ([], [3]))      # 맨 끝이 지워진 경우
+
+    def test_no_change(self):
+        self.assertEqual(lc.diff_lines(list("abc"), list("abc")), ([], []))
+
+    def test_separate_edits(self):
+        a = [str(i) for i in range(20)]
+        b = list(a)
+        b[2], b[15] = "x", "y"
+        self.assertEqual(lc.diff_lines(a, b), ([[3, 3], [16, 16]], []))
+
+    def test_unified_marks_and_folds(self):
+        a = [str(i) for i in range(30)]
+        b = list(a)
+        b[10] = "changed"
+        rows = lc.unified(a, b)
+        self.assertEqual([r for r in rows if r[0] in "+-"], [["-", 11, None, "10"], ["+", None, 11, "changed"]])
+        self.assertEqual(rows[0], ["@", None, None, 7])          # 앞의 같은 줄 7개는 접힌다
+        self.assertEqual(rows[-1][0], "@")
+        self.assertEqual(lc.unified(a, a), [])
+
+
+class ReadTest(unittest.TestCase):
+    def test_decode_handles_windows_encodings(self):
+        self.assertEqual(lc.decode("가\r\n나".encode("utf-8-sig")), "가\n나")
+        self.assertEqual(lc.decode("한글".encode("cp949")), "한글")
+        self.assertEqual(lc.decode("한글".encode("utf-16")), "한글")
+        self.assertIsNone(lc.decode(b"\x00\x01\x02binary"))
+
+    def test_clean_text_keeps_last_progress_state(self):
+        self.assertEqual(lc.clean_text("10%\r50%\r100%\ndone"), "100%\ndone")
+        self.assertEqual(lc.clean_text("\x1b[31mred\x1b[0m"), "red")
+
+    def test_excluded_names(self):
+        for name in (".env", ".env.local", "credentials.json", "id.pem", "photo.PNG"):
+            self.assertFalse(lc.name_ok(name), name)
+        self.assertTrue(lc.name_ok("app.py"))
+
+
+class NotebookTest(unittest.TestCase):
+    def setUp(self):
+        lc.blobs.clear()
+        lc.HIST_DIR = None
+
+    def test_images_are_pulled_out(self):
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+        text = notebook([("code", "plot()", {"output_type": "display_data", "metadata": {},
+                                             "data": {"image/png": png, "text/plain": "<Figure>"}})])
+        lang, cells = lc.parse_nb(text)
+        out = cells[0]["o"][0]
+        self.assertEqual((lang, out["k"], out["w"], out["ht"]), ("python", "i", 1, 1))
+        self.assertNotIn(png, json.dumps(cells))
+        self.assertEqual(lc.get_blob(out["h"])[0], "image/png")
+
+    def test_latex_output_is_rendered_as_markdown(self):
+        text = notebook([("code", "x", {"output_type": "execute_result", "metadata": {},
+                                        "data": {"text/latex": "$x^2$", "text/plain": "x**2"}})])
+        self.assertEqual(lc.parse_nb(text)[1][0]["o"], [{"k": "m", "x": "$x^2$"}])
+
+    def test_changed_lines_inside_a_cell(self):
+        old = lc.parse_nb(notebook([("markdown", "# 제목"), ("code", "a = 1\nb = 2\nc = 3"), ("code", "keep()")]))[1]
+        new = lc.parse_nb(notebook([("markdown", "# 제목"), ("code", "a = 1\nb = 20\nc = 3"), ("code", "keep()"),
+                                    ("code", "brand_new()")]))[1]
+        marked = lc.mark_cells(old, new)
+        self.assertNotIn("c", marked[0])
+        self.assertEqual((marked[1]["c"], marked[1]["cl"], marked[1]["cd"]), (1, [[2, 2]], []))
+        self.assertNotIn("c", marked[2])
+        self.assertEqual(marked[3]["c"], 1)
+        self.assertNotIn("cl", marked[3])                        # 새 셀은 셀 전체를 표시한다
+
+    def test_output_only_change(self):
+        def nb(text):
+            return lc.parse_nb(notebook([("code", "run()", {"output_type": "stream", "name": "stdout", "text": text})]))[1]
+        self.assertEqual(lc.mark_cells(nb("1\n"), nb("2\n"))[0]["c"], 2)
+
+
+class HistoryTest(unittest.TestCase):
+    def setUp(self):
+        lc.hist.clear()
+        lc.hist_bytes = 0
+        lc.journal = None
+
+    def add(self, text, ts):
+        ver = lc.add_version("f.py", lc.Version((int(ts * 1e9), len(text)), "text", text=text))
+        ver.ts = ts
+        return ver
+
+    def test_same_content_is_not_a_new_version(self):
+        self.add("a", 100)
+        self.add("a", 200)
+        self.assertEqual(len(lc.hist["f.py"]), 1)
+
+    def test_frequent_saves_are_thinned(self):
+        self.add("v0", 0)
+        for i in range(1, 62):                                   # 1초마다 61번 저장
+            self.add(f"v{i}", 1000 + i)
+        times = [v.ts for v in lc.hist["f.py"]]
+        self.assertLess(len(times), 8)
+        self.assertEqual(lc.hist["f.py"][-1].text, "v61")        # 최신본은 항상 남는다
+        self.assertEqual(lc.hist["f.py"][0].text, "v0")          # 처음 상태도 남는다
+        gaps = [b - a for a, b in zip(times[1:-1], times[2:-1])]
+        self.assertTrue(all(g >= lc.MIN_GAP for g in gaps), gaps)
+
+    def test_latest_is_compared_with_a_minute_ago(self):
+        self.add("v0", 0)
+        self.add("v1", 1000)
+        self.add("v2", 1040)
+        last = self.add("v3", 1100)
+        self.assertEqual(lc.pick_base("f.py", last).text, "v2")  # 60초보다 오래된 것 중 가장 최근
+        first = lc.hist["f.py"][0]
+        self.assertIsNone(lc.pick_base("f.py", first))
+
+    def test_first_changed_line(self):
+        self.add("a\nb\nc\n", 0)
+        self.assertEqual(self.add("a\nB\nc\n", 100).at, 2)
+
+
+class AppTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = load_app()
+
+    def test_qr_matches_verified_output(self):
+        # 이 값은 QR 해독기(jsQR)로 읽어 주소가 그대로 나오는 것을 확인한 결과다
+        m = self.app.qr_matrix("http://192.168.0.180:8000")
+        bits = "".join("1" if c else "0" for row in m for c in row)
+        self.assertEqual(len(m), 25)
+        self.assertEqual(hashlib.sha1(bits.encode()).hexdigest(), QR_SHA1)
+
+    def test_qr_structure(self):
+        for text in ("a", "http://10.0.0.1:8000", "https://example.com/" + "x" * 150):
+            m = self.app.qr_matrix(text)
+            n = len(m)
+            self.assertEqual((n - 17) % 4, 0)
+            for ox, oy in ((0, 0), (n - 7, 0), (0, n - 7)):      # 세 모서리의 위치 찾기 패턴
+                self.assertTrue(all(m[oy][ox + i] and m[oy + 6][ox + i] and m[oy + i][ox] and m[oy + i][ox + 6]
+                                    for i in range(7)))
+                self.assertTrue(all(m[oy + 2 + j][ox + 2 + i] for i in range(3) for j in range(3)))
+        self.assertIsNone(self.app.qr_matrix("x" * 500))
+
+    def test_icon_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.ico"
+            self.app.make_icon(p)
+            data = p.read_bytes()
+            self.assertEqual(data[:6], b"\x00\x00\x01\x00\x05\x00")
+            self.assertGreater(len(data), 5000)
+
+
+QR_SHA1 = "4388cbf495d75a97ace204fa19cc23403e380373"
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class ServerTest(unittest.TestCase):
+    """서버를 실제로 띄워서 확인한다."""
+    TOKEN = "test-admin-token"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name) / "share"
+        cls.data = Path(cls.tmp.name) / "data"
+        (cls.root / "src").mkdir(parents=True)
+        (cls.root / "src" / "app.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+        (cls.root / ".env").write_text("SECRET=1", encoding="utf-8")
+        (cls.root / "nb.ipynb").write_text(notebook([("markdown", "# 제목"), ("code", "x = 1")]), encoding="utf-8")
+        cls.proc = None
+        cls.start()
+
+    @classmethod
+    def start(cls):
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(os.environ, LIVE_CODE_ADMIN=cls.TOKEN, PYTHONIOENCODING="utf-8")
+        cls.proc = subprocess.Popen(
+            [sys.executable, str(HERE / "live_code.py"), str(cls.root), "--port", str(cls.port),
+             "--data-dir", str(cls.data)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cls.wait(lambda: cls.get("/api/status")[0] == 200, "서버가 뜨지 않았습니다")
+
+    @classmethod
+    def stop(cls):
+        if cls.proc:
+            cls.proc.terminate()
+            cls.proc.wait(10)
+            cls.proc = None
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop()
+        cls.tmp.cleanup()
+
+    @classmethod
+    def get(cls, path, admin=False, body=None):
+        headers = {"X-Admin": cls.TOKEN} if admin else {}
+        data = None
+        if body is not None:
+            data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(cls.base + path, data=data, headers=headers), timeout=5) as r:
+                raw = r.read()
+                return r.status, json.loads(raw) if "json" in r.headers.get("Content-Type", "") else raw
+        except urllib.error.HTTPError as e:
+            return e.code, None
+        except OSError:
+            return 0, None
+
+    @staticmethod
+    def wait(cond, msg, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                if cond():
+                    return
+            except (KeyError, TypeError, IndexError):
+                pass
+            time.sleep(0.1)
+        raise AssertionError(msg)
+
+    def write(self, text, name="src/app.py"):
+        time.sleep(0.05)
+        (self.root / name).write_text(text, encoding="utf-8")
+
+    def doc(self, name="src/app.py", extra=""):
+        return self.get("/api/doc?path=" + name + extra)[1]
+
+    def setUp(self):
+        self.get("/api/pause", admin=True, body={"on": False})
+
+    def test_1_lists_files_and_hides_secrets(self):
+        files = [f[0] for f in self.get("/api/state")[1]["files"]]
+        self.assertEqual(sorted(files), ["nb.ipynb", "src/app.py"])
+        self.assertEqual(self.get("/api/doc?path=.env")[0], 404)
+        self.assertEqual(self.get("/api/raw?path=.env")[0], 404)
+        self.assertEqual(self.get("/api/raw?path=../data/x")[0], 404)
+        self.assertEqual(self.get("/lib/evil.js")[0], 404)
+        self.assertEqual(self.get("/lib/../live_code.py")[0], 404)
+
+    def test_2_save_shows_changed_lines(self):
+        self.write("a = 1\nb = 20\nc = 3\nd = 4\n")
+        self.wait(lambda: "b = 20" in self.doc()["text"], "저장이 반영되지 않았습니다")
+        d = self.doc()
+        self.assertEqual((d["chg"], d["del"], d["at"]), ([[2, 2], [4, 4]], [], 2))
+        versions = self.get("/api/history?path=src/app.py")[1]["versions"]
+        self.assertEqual(len(versions), 2)
+        rows = self.get(f"/api/diff?path=src/app.py&a={versions[0]['v']}")[1]["rows"]
+        self.assertEqual([r[0] + r[3] for r in rows if r[0] != " "], ["-b = 2", "+b = 20", "+d = 4"])
+        old = self.doc(extra=f"&v={versions[0]['v']}")
+        self.assertEqual(old["text"], "a = 1\nb = 2\nc = 3\n")
+
+    def test_3_pause_needs_admin_and_holds_changes(self):
+        self.wait(lambda: self.doc()["text"], "문서를 읽지 못했습니다")
+        before = self.doc()["text"]
+        self.assertEqual(self.get("/api/pause", body={"on": True})[0], 403)
+        self.assertEqual(self.get("/api/pause", admin=True, body={"on": True})[1], {"paused": True})
+        self.write(before + "secret_answer = 42\n")
+        time.sleep(1.2)
+        self.assertEqual(self.doc()["text"], before)
+        self.assertEqual(self.get("/api/raw?path=src/app.py")[0], 423)
+        self.assertEqual(self.get("/api/zip")[0], 423)
+        self.assertTrue(self.get("/api/status")[1]["paused"])
+        self.get("/api/pause", admin=True, body={"on": False})
+        self.wait(lambda: "secret_answer" in self.doc()["text"], "재개 뒤에 반영되지 않았습니다")
+
+    def test_4_point_is_broadcast(self):
+        self.assertEqual(self.get("/api/point", body={"path": "src/app.py", "n": 2})[0], 403)
+        p = self.get("/api/point", admin=True, body={"path": "src/app.py", "n": 2})[1]["point"]
+        self.assertEqual((p["path"], p["n"]), ("src/app.py", 2))
+        self.assertEqual(self.get("/api/state")[1]["point"]["n"], 2)
+        self.assertIsNone(self.get("/api/point", admin=True, body={"path": "nope.py", "n": 1})[1]["point"])
+
+    def test_5_viewer_names_are_for_the_teacher_only(self):
+        url = self.base + "/events?c=student1&n=" + urllib.request.quote("홍길동")
+        with urllib.request.urlopen(url, timeout=5) as stream:
+            first = json.loads(stream.readline().decode()[6:])
+            self.assertTrue(first["init"])
+            self.assertEqual(first["viewers"], 1)
+            self.assertEqual(self.get("/api/viewers")[0], 403)
+            names = [v["name"] for v in self.get("/api/viewers", admin=True)[1]["viewers"]]
+            self.assertEqual(names, ["홍길동"])
+            self.assertNotIn("names", self.get("/api/status")[1])
+        self.wait(lambda: self.get("/api/status")[1]["viewers"] == 0, "접속자 수가 줄지 않았습니다", 20)
+
+    def test_6_notebook_cell_lines(self):
+        self.wait(lambda: self.doc("nb.ipynb")["cells"], "노트북을 읽지 못했습니다")
+        self.write(notebook([("markdown", "# 제목"), ("code", "x = 1\ny = 2")]), "nb.ipynb")
+        self.wait(lambda: "y = 2" in self.doc("nb.ipynb")["cells"][1]["s"], "노트북 저장이 반영되지 않았습니다")
+        cell = self.doc("nb.ipynb")["cells"][1]
+        self.assertEqual((cell["c"], cell["cl"]), (1, [[2, 2]]))
+
+    def test_7_history_survives_restart(self):
+        before = len(self.get("/api/history?path=src/app.py")[1]["versions"])
+        self.assertGreaterEqual(before, 2)
+        self.stop()
+        self.start()
+        self.wait(lambda: self.doc()["text"], "다시 띄운 서버가 문서를 주지 않습니다")
+        after = self.get("/api/history?path=src/app.py")[1]["versions"]
+        self.assertEqual(len(after), before)
+        self.assertTrue(self.get("/api/status")[1]["saved"])
+
+
+if __name__ == "__main__":
+    unittest.main()
