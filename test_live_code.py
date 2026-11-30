@@ -378,5 +378,90 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(self.get("/api/status")[1]["saved"])
 
 
+class PrivateTest(unittest.TestCase):
+    """내 자료 보기(--private). 이 PC에서만 열리고 학생 공유와 섞이지 않아야 한다."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name).resolve() / "notes"
+        cls.data = Path(cls.tmp.name).resolve() / "data"
+        (cls.root / "unit").mkdir(parents=True)
+        (cls.root / "unit" / "plan.md").write_text("# 교안\n", encoding="utf-8")
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.proc = subprocess.Popen(
+            [sys.executable, str(HERE / "live_code.py"), "--private", str(cls.root), "--port", str(cls.port),
+             "--data-dir", str(cls.data)], env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ServerTest.wait(lambda: cls.req("/api/status")[0] == 200, "서버가 뜨지 않았습니다")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc.poll() is None:
+            cls.proc.terminate()
+        cls.proc.wait(10)
+        cls.tmp.cleanup()
+
+    @classmethod
+    def req(cls, path, headers=None, data=None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(cls.base + path, data=data, headers=headers or {}),
+                                        timeout=5) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, b""
+        except OSError:
+            return 0, b""
+
+    def test_1_local_only(self):
+        code, raw = self.req("/api/state")
+        self.assertEqual(code, 200)
+        st = json.loads(raw)
+        self.assertTrue(st["private"])
+        self.assertEqual(st["join"], "")                    # 학생에게 알려 줄 주소가 없다
+        self.assertIn(b'<body class="private">', self.req("/")[1])
+        # 터널이나 다른 이름으로 들어온 요청은 받지 않는다
+        self.assertEqual(self.req("/api/state", {"Host": f"example.com:{self.port}"})[0], 403)
+        self.assertEqual(self.req("/api/state", {"Cf-Connecting-Ip": "1.2.3.4"})[0], 403)
+        self.assertEqual(self.req("/api/state", {"X-Forwarded-For": "1.2.3.4"})[0], 403)
+        self.assertEqual(self.req("/", {"Host": f"example.com:{self.port}"})[0], 403)
+
+    def test_2_bound_to_loopback(self):
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+        except OSError:
+            self.skipTest("네트워크가 없어 확인할 수 없습니다")
+        finally:
+            s.close()
+        if ip.startswith("127."):
+            self.skipTest("네트워크가 없어 확인할 수 없습니다")
+        with self.assertRaises(OSError):                    # 같은 네트워크의 주소로는 연결 자체가 안 된다
+            socket.create_connection((ip, self.port), timeout=2).close()
+
+    def test_3_no_history_on_disk(self):
+        self.assertEqual(self.req("/api/doc?path=unit/plan.md")[0], 200)
+        self.assertFalse((self.data / "history").exists())
+
+    def test_4_share_refused(self):
+        # 내 자료로 쓰는 폴더, 그 안쪽, 그 바깥쪽 모두 학생 공유로는 열리지 않는다
+        for folder in (self.root, self.root / "unit", self.root.parent):
+            r = subprocess.run(
+                [sys.executable, str(HERE / "live_code.py"), str(folder), "--port", str(free_port()),
+                 "--data-dir", str(self.data)], env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                capture_output=True, timeout=20)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("내 자료 보기", r.stderr.decode("utf-8"))
+
+    def test_5_quit(self):
+        self.assertEqual(self.req("/api/quit", data=b"{}")[0], 403)     # 머리말 없이는 끝낼 수 없다
+        self.assertIsNone(self.proc.poll())
+        self.assertEqual(self.req("/api/quit", {"X-Live-Code": "1"}, b"{}")[0], 200)
+        self.assertEqual(self.proc.wait(10), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

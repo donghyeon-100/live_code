@@ -75,6 +75,8 @@ LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; 
 ROOT: Path
 JOIN_URL = ""
 ADMIN = ""                       # 강사만 아는 값. 일시정지와 "여기 보세요"에 필요하다
+PRIVATE = False                  # 내 자료 보기: 이 PC의 브라우저에서만 열린다. 학생에게는 닿지 않는다
+PRIV_PORT = 8790                 # 내 자료 보기의 기본 포트. 학생 공유(8000)와 겹치지 않게 멀리 둔다
 DATA_DIR = None                  # 라이브러리와 저장 이력을 두는 곳
 HIST_DIR = None                  # 이 공유 폴더의 저장 이력. None이면 디스크에 남기지 않는다
 state = {"version": 0, "files": {}, "dirs": [], "last": None, "vseq": 0,
@@ -151,7 +153,8 @@ def stat_sig(rel: str):
 
 
 def watcher():
-    interval = 0.3
+    base = 1.5 if PRIVATE else 0.3      # 내 자료는 자주 바뀌지 않으니 느긋하게 본다
+    interval = base
     tries = {}                   # 아직 못 읽은 파일 -> 시도 횟수
     while True:
         time.sleep(interval)
@@ -160,7 +163,7 @@ def watcher():
         t0 = time.perf_counter()
         files, dirs = scan()
         # 폴더가 커서 훑는 데 오래 걸리면 그만큼 천천히 돈다
-        interval = min(3.0, max(0.3, (time.perf_counter() - t0) * 10))
+        interval = min(3.0, max(base, (time.perf_counter() - t0) * 10))
         with cond:
             old, old_dirs = state["files"], state["dirs"]
         if files == old and dirs == old_dirs:
@@ -531,7 +534,30 @@ def ensure(rel: str, sig, strict=False):
             if state["paused"]:  # 멈춘 동안에는 디스크의 새 내용을 읽어 내보내지 않는다
                 return vs[-1] if vs else None
         ver = build(rel, sig, strict)
-        return add_version(rel, ver) if ver else None
+        if ver is None:
+            return None
+        ver = add_version(rel, ver)
+        if PRIVATE:
+            trim_cache(rel)
+        return ver
+
+
+def trim_cache(keep: str):
+    """내 자료 보기: 열어 본 문서를 메모리에 오래 쌓아 두지 않는다. 오래전에 연 것부터 버린다."""
+    global hist_bytes
+    with hist_lock:
+        while hist_bytes > HIST_MAX_BYTES and len(hist) > 1:
+            rel = next(k for k in hist if k != keep)
+            hist_bytes -= sum(v.size for v in hist.pop(rel))
+
+
+def peek(rel: str, sig):
+    """검색용. 이미 읽어 둔 것이 있으면 쓰고, 없으면 읽기만 하고 남기지 않는다."""
+    with hist_lock:
+        vs = hist.get(rel)
+        if vs and vs[-1].sig == sig:
+            return vs[-1]
+    return build(rel, sig, False)
 
 
 def find_version(rel: str, vid: str):
@@ -652,7 +678,7 @@ def search(q: str):
         files = sorted(state["files"].items())
     hits = []
     for rel, sig in files:
-        ver = ensure(rel, sig)
+        ver = peek(rel, sig) if PRIVATE else ensure(rel, sig)
         if ver is None or ver.kind == "x" or ql not in ver.low:
             continue
         if ver.kind == "nb":     # 노트북은 셀 본문만 보고 번호는 셀 순번이다
@@ -881,7 +907,23 @@ class Handler(BaseHTTPRequestHandler):
             ip = self.headers.get("Cf-Connecting-Ip", ip)
         return ip[:45]
 
+    def allowed(self):
+        """내 자료 보기는 이 PC의 브라우저가 localhost로 연 요청만 받는다.
+        터널을 거쳤거나 다른 이름으로 들어온 요청은 거절한다."""
+        if not PRIVATE:
+            return True
+        port = self.server.server_address[1]
+        ok = (self.client_address[0] == "127.0.0.1"
+              and self.headers.get("Host", "") in (f"localhost:{port}", f"127.0.0.1:{port}")
+              and not any(self.headers.get(h) for h in ("Cf-Connecting-Ip", "X-Forwarded-For", "Forwarded")))
+        if not ok:
+            self.close_connection = True
+            self.send(403, "이 PC에서만 열 수 있습니다")
+        return ok
+
     def do_GET(self):
+        if not self.allowed():
+            return
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         arg = lambda k: qs.get(k, [""])[0]
@@ -899,7 +941,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = {"version": state["version"], "root": ROOT.name, "join": JOIN_URL,
                         "files": [[k, v[0] // 1_000_000] for k, v in sorted(state["files"].items())],
                         "dirs": state["dirs"], "last": state["last"], "viewers": len(viewers),
-                        "paused": state["paused"], "point": state["point"]}
+                        "paused": state["paused"], "point": state["point"], "private": PRIVATE}
             return self.send_json(body)
         if route == "/api/status":   # 실행 창(live_code_app.pyw)이 1초마다 묻는다
             with cond:
@@ -908,7 +950,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = {"root": ROOT.name, "join": JOIN_URL, "viewers": len(viewers),
                         "files": len(state["files"]), "last": last, "paused": state["paused"],
                         "offline": state["offline"], "saved": HIST_DIR is not None,
-                        "last_ms": sig[0] // 1_000_000 if sig else None}
+                        "last_ms": sig[0] // 1_000_000 if sig else None, "private": PRIVATE}
+            if PRIVATE:
+                body["path"] = str(ROOT)
             if self.is_admin():
                 body["names"] = viewer_list()
             return self.send_json(body)
@@ -943,6 +987,13 @@ class Handler(BaseHTTPRequestHandler):
         self.not_found()
 
     def do_POST(self):
+        if not self.allowed():
+            return
+        if PRIVATE and urlparse(self.path).path == "/api/quit" and self.headers.get("X-Live-Code") == "1":
+            self.close_connection = True          # 화면의 "끝내기". 다른 사이트는 이 머리말을 붙여 보낼 수 없다
+            self.send_json({"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -1169,6 +1220,14 @@ header{display:flex;align-items:center;gap:6px;height:44px;padding:0 10px;border
 #crumb b{color:var(--fg)}
 #when{color:var(--mut);font-size:12px;border-color:transparent;padding:0 6px;display:none}
 #when:hover{border-color:var(--line)}
+#priv,#quit,#privnote{display:none}
+body.private{--acc:#e8a13a;--accbg:#e8a13a22;border-top:4px solid var(--acc)}
+:root[data-theme=light] body.private{--acc:#b45309;--accbg:#b453091a}
+body.private #viewers,body.private #me,body.private #join,body.private #follow,body.private #pause{display:none!important}
+body.private #priv{display:inline-block;color:var(--acc);border:1px solid var(--acc);background:var(--accbg);border-radius:999px;padding:1px 10px;font-size:12px;font-weight:600;white-space:nowrap;flex-shrink:0}
+body.private #privnote{display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body.private #quit{display:inline-block}
+body.private .brand .name::before{content:"내 자료 · ";color:var(--acc)}
 #pchip{display:none;color:var(--warn);border:1px solid var(--warn);border-radius:999px;padding:1px 10px;font-size:12px;white-space:nowrap;flex-shrink:0}
 body.paused #pchip{display:inline-block}
 #pause{display:none}
@@ -1281,7 +1340,7 @@ pre.out,pre.plain{white-space:pre-wrap;word-break:break-word}
   <div class="brand"><span class="dot" id="dot"></span><span class="name" id="root">Live Code</span><span class="conn" id="conn"></span></div>
   <div class="search"><input id="q" placeholder="파일·내용 검색  (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="파일·내용 검색"><b id="qx">✕</b></div>
   <div id="nav"></div>
-  <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button></div>
+  <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button><span id="privnote">학생에게 공유되지 않습니다</span><button id="quit" title="내 자료 보기를 끝냅니다">끝내기</button></div>
 </aside>
 <div id="grip" title="끌어서 폭 조절"></div>
 <div id="shade"></div>
@@ -1289,6 +1348,7 @@ pre.out,pre.plain{white-space:pre-wrap;word-break:break-word}
   <header>
     <button class="icon" id="side" title="파일 목록 열기/닫기" aria-label="파일 목록 열기/닫기">☰</button>
     <div id="crumb">파일을 고르세요</div>
+    <span id="priv" title="이 PC의 브라우저에서만 열립니다. 다른 PC에서는 접속되지 않습니다">내 자료 · 이 PC에서만 보임</span>
     <span id="pchip" title="강사가 공유를 잠시 멈췄습니다. 다시 시작하면 그동안 바뀐 내용이 한꺼번에 보입니다">일시정지됨</span>
     <button id="when" title="저장 이력 보기"></button>
     <button id="mdp" style="display:none" title="마크다운을 문서처럼 보기">미리보기</button>
@@ -1314,8 +1374,9 @@ const enc=encodeURIComponent;
 const store={get(k,d){try{return localStorage.getItem(k)??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 const flag=(k,d)=>store.get(k,d?'1':'0')==='1';
 const LANG={yml:'yaml',htm:'html',txt:null,log:null,csv:null,env:null};
+const priv=document.body.classList.contains('private'),APP=priv?'내 자료':'Live Code';   // 내 자료 보기: 이 PC에서만 열리는 화면
 let S={files:[],dirs:[],last:null,viewers:0,join:'',paused:false,point:null},mt={},cur=null,curV=null,doc=null,mode='text',recent={},follow=true,
-    fs=+store.get('fs',14)||14,sw=+store.get('sw',280)||280,wrap=flag('wrap',0),showChg=flag('chg',1),mdPrev=flag('mdp',0),
+    fs=+store.get('fs',14)||14,sw=+store.get('sw',280)||280,wrap=flag('wrap',0),showChg=flag('chg',1),mdPrev=flag('mdp',priv),
     q='',hits=null,qTimer=0,qSeq=0,pillPath=null,pillPoint=false,started=false,copySrc='',loadSeq=0,srcOnce=false,popFor=null,closed,
     isAdmin=false,myName=store.get('name',null),es=null;
 try{closed=new Set(JSON.parse(store.get('closed','[]')))}catch(e){closed=new Set()}
@@ -1627,7 +1688,7 @@ function crumb(){
   $('crumb').innerHTML=(i<0?'':'<span class="dirp">'+esc(path.slice(0,i+1)).replace(/\//g,' / ')+'</span>')+'<b>'+esc(path.slice(i+1))+'</b>';
   $('crumb').title=path;
   $('when').style.display='inline-block';$('when').textContent=fmt(doc.ts)+' 저장 ▾';
-  document.title=path.slice(i+1)+' · Live Code';
+  document.title=path.slice(i+1)+' · '+APP;
 }
 function target(n){
   if(!n||mode==='diff')return null;
@@ -1692,7 +1753,7 @@ function clearView(){
   loadSeq++;cur=null;curV=null;doc=null;copySrc='';mode='text';
   $('nb').replaceChildren();$('nb').style.display='none';$('code').style.display='block';$('code').innerHTML='';
   $('crumb').textContent='파일을 고르세요';$('when').style.display='none';$('mdp').style.display='none';$('banner').style.display='none';
-  document.title='Live Code';
+  document.title=APP;
 }
 async function onFiles(d){
   $('dot').classList.remove('off');
@@ -1727,7 +1788,7 @@ async function onEvent(d){
 }
 function connect(){
   if(es)es.close();
-  es=new EventSource('/events?c='+enc(cid)+'&n='+enc(isAdmin?'(강사 화면)':myName||''));
+  es=new EventSource('/events?c='+enc(cid)+'&n='+enc(priv?'(내 자료)':isAdmin?'(강사 화면)':myName||''));
   let chain=Promise.resolve();
   es.onmessage=e=>{const d=JSON.parse(e.data);chain=chain.then(()=>onEvent(d)).catch(()=>{})};
   es.onerror=()=>{$('dot').classList.add('off');$('conn').textContent='연결 끊김, 재시도 중'};
@@ -1847,11 +1908,18 @@ document.addEventListener('keydown',e=>{
 });
 setFs(fs);setSw(sw);setWrap(wrap);setTheme(store.get('theme','dark'));
 if(innerWidth<=760)document.body.classList.add('noside');
+$('quit').onclick=async()=>{
+  if(!confirm('내 자료 보기를 끝낼까요?'))return;
+  try{await fetch('/api/quit',{method:'POST',headers:{'X-Live-Code':'1'}})}catch(e){}
+  if(es)es.close();
+  document.body.innerHTML='<div style="margin:auto;color:var(--mut)">내 자료 보기를 끝냈습니다. 이 탭은 닫아도 됩니다.</div>';
+};
+if(priv){setFollow(false);document.title=APP}
 (async()=>{
   if(adm){try{isAdmin=!!(await (await fetch('/api/admin',{headers:ah()})).json()).ok}catch(e){}}
   document.body.classList.toggle('admin',isAdmin);
   connect();
-  if(!isAdmin&&myName===null)nameModal();     // 처음 들어온 학생에게만 이름을 묻는다
+  if(!priv&&!isAdmin&&myName===null)nameModal();     // 처음 들어온 학생에게만 이름을 묻는다
 })();
 </script></body></html>"""
 
@@ -1884,19 +1952,123 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def main():
-    global ROOT, JOIN_URL, ADMIN, DATA_DIR, HIST_DIR
+def tk_ask(code: str) -> str:
+    """폴더 고르기 같은 창을 잠깐 띄운다. 따로 띄우고 끝내므로 Tk가 메모리에 남지 않는다."""
+    import subprocess
+    import sys
+    fd, out = tempfile.mkstemp(suffix=".txt")
+    os.close(fd)
+    try:
+        subprocess.run([sys.executable, "-c", code, out], timeout=600,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return Path(out).read_text(encoding="utf-8").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    finally:
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+
+
+ASK_FOLDER = """import sys, tkinter as tk
+from tkinter import filedialog
+r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True)
+d = filedialog.askdirectory(parent=r, title='내 자료 보기 - 볼 폴더를 고르세요')
+open(sys.argv[1], 'w', encoding='utf-8').write(d or '')
+"""
+
+
+def private_conf() -> Path:
+    return DATA_DIR / "private.json"
+
+
+def private_folder():
+    """내 자료 보기로 마지막에 연 폴더. 학생 공유에서 이 폴더를 막는 데도 쓴다."""
+    try:
+        d = json.loads(private_conf().read_text(encoding="utf-8")).get("folder")
+        return Path(d) if d else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def remember_private(root: Path):
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        private_conf().write_text(json.dumps({"folder": str(root)}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def running_private(port: int):
+    """그 포트에 내 자료 보기가 이미 떠 있으면 보고 있는 폴더를 돌려준다."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=1.5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        return d.get("path") if d.get("private") else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def open_private(a, port: int):
+    """내 자료 보기용 서버를 연다. 이미 떠 있으면 그 화면을 다시 열고 (None, 포트)를 돌려준다."""
+    for p in range(port, port + 10):
+        try:
+            return Server(("127.0.0.1", p), Handler), p
+        except OSError:
+            seen = running_private(p)
+            if seen is None:
+                continue                            # 다른 프로그램이 쓰는 포트
+            if a.folder is None or Path(seen) == ROOT:
+                return None, p
+            try:                                    # 다른 폴더를 보고 있으면 끝내고 이 폴더로 다시 연다
+                urllib.request.urlopen(urllib.request.Request(
+                    f"http://127.0.0.1:{p}/api/quit", data=b"{}", headers={"X-Live-Code": "1"}), timeout=3).read()
+            except OSError:
+                pass
+            for _ in range(30):
+                time.sleep(0.1)
+                try:
+                    return Server(("127.0.0.1", p), Handler), p
+                except OSError:
+                    pass
+    raise SystemExit(f"{port}번부터 열 수 있는 포트가 없습니다.")
+
+
+def main(argv=None):
+    global ROOT, JOIN_URL, ADMIN, DATA_DIR, HIST_DIR, PRIVATE, PAGE_RAW, PAGE_GZ
+    global HIST_MAX_BYTES, BLOB_MAX_BYTES, MAX_VERSIONS
     ap = argparse.ArgumentParser()
-    ap.add_argument("folder")
-    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("folder", nargs="?")
+    ap.add_argument("--port", type=int)
     ap.add_argument("--data-dir", help="라이브러리와 저장 이력을 둘 곳")
     ap.add_argument("--no-save", action="store_true", help="저장 이력을 디스크에 남기지 않는다")
-    a = ap.parse_args()
-    ROOT = Path(a.folder).expanduser().resolve()
+    ap.add_argument("--private", action="store_true",
+                    help="내 자료 보기. 이 PC의 브라우저에서만 열리고 저장 이력을 남기지 않는다")
+    ap.add_argument("--pick", action="store_true", help="내 자료 보기에서 폴더를 다시 고른다")
+    ap.add_argument("--open", action="store_true", help="시작하면 브라우저로 연다")
+    a = ap.parse_args(argv)
+    PRIVATE = a.private
+    DATA_DIR = Path(a.data_dir).expanduser().resolve() if a.data_dir else default_data_dir()
+    folder = a.folder
+    if PRIVATE and not folder:
+        last = None if a.pick else private_folder()
+        folder = str(last) if last and last.is_dir() else tk_ask(ASK_FOLDER)
+        if not folder:
+            raise SystemExit("폴더를 고르지 않았습니다.")
+    if not folder:
+        ap.error("공유할 폴더를 적어 주세요")
+    ROOT = Path(folder).expanduser().resolve()
     if not ROOT.is_dir():
         raise SystemExit(f"폴더가 없습니다: {ROOT}")
+    port = a.port or (PRIV_PORT if PRIVATE else 8000)
+    if PRIVATE:
+        return serve_private(a, port)
+    mine = private_folder()
+    if mine and (mine == ROOT or mine in ROOT.parents or ROOT in mine.parents):
+        # 실수로 강사 자료를 학생에게 여는 일을 막는다
+        raise SystemExit(f"'내 자료 보기'로 쓰는 폴더({mine})와 겹쳐서 학생에게 공유하지 않습니다. 다른 폴더를 고르세요.")
     ADMIN = os.environ.get("LIVE_CODE_ADMIN") or secrets.token_urlsafe(9)
-    DATA_DIR = Path(a.data_dir).expanduser().resolve() if a.data_dir else default_data_dir()
     if not a.no_save:
         HIST_DIR = DATA_DIR / "history" / sha(str(ROOT), 12)
         if not load_history():
@@ -1906,19 +2078,53 @@ def main():
     if files:
         state["last"] = max(files, key=lambda k: files[k][0])
     try:
-        server = Server(("0.0.0.0", a.port), Handler)
+        server = Server(("0.0.0.0", port), Handler)
     except OSError:
-        raise SystemExit(f"{a.port}번 포트를 이미 다른 프로그램이 쓰고 있습니다. --port 8001 처럼 바꿔 실행하세요.")
-    JOIN_URL = f"http://{lan_ip()}:{a.port}"
+        raise SystemExit(f"{port}번 포트를 이미 다른 프로그램이 쓰고 있습니다. --port 8001 처럼 바꿔 실행하세요.")
+    JOIN_URL = f"http://{lan_ip()}:{port}"
     atexit.register(clean_zips, True)
     threading.Thread(target=warm, args=(dict(files),), daemon=True).start()
     threading.Thread(target=watcher, daemon=True).start()
     threading.Thread(target=prefetch, daemon=True).start()
     print(f"공유 폴더: {ROOT}")
-    print(f"강사용 주소:  http://localhost:{a.port}/#admin={ADMIN}  (일시정지, 여기 보세요)")
+    print(f"강사용 주소:  http://localhost:{port}/#admin={ADMIN}  (일시정지, 여기 보세요)")
     print(f"학생 접속용:  {JOIN_URL}  (같은 Wi-Fi)")
     print("저장 이력: " + (str(HIST_DIR) if HIST_DIR else "디스크에 남기지 않음"))
     print("종료: Ctrl+C", flush=True)
+    if a.open:
+        import webbrowser
+        webbrowser.open(f"http://localhost:{port}/#admin={ADMIN}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def serve_private(a, port: int):
+    """내 자료 보기. 127.0.0.1에만 열어서 다른 PC에서는 접속 자체가 되지 않는다.
+    저장 이력을 디스크에 남기지 않고, 파일은 열 때만 읽고, 메모리에 쌓는 양도 작게 잡는다."""
+    global PAGE_RAW, PAGE_GZ, HIST_MAX_BYTES, BLOB_MAX_BYTES, MAX_VERSIONS
+    import webbrowser
+    HIST_MAX_BYTES, BLOB_MAX_BYTES, MAX_VERSIONS = 20_000_000, 40_000_000, 2
+    server, port = open_private(a, port)
+    url = f"http://localhost:{port}"
+    if server is None:
+        print(f"이미 열려 있습니다: {url}", flush=True)
+        webbrowser.open(url)
+        return
+    remember_private(ROOT)
+    PAGE_RAW = PAGE.replace("<body>", '<body class="private">', 1).encode("utf-8")
+    PAGE_GZ = gzip.compress(PAGE_RAW, 9)
+    files, dirs = scan()
+    state["files"], state["dirs"] = files, dirs
+    atexit.register(clean_zips, True)
+    threading.Thread(target=watcher, daemon=True).start()
+    threading.Thread(target=prefetch, daemon=True).start()
+    print(f"내 자료 보기: {ROOT}")
+    print(f"주소: {url}  (이 PC에서만 열립니다)")
+    print("종료: 화면의 끝내기 또는 Ctrl+C", flush=True)
+    if a.open:
+        webbrowser.open(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
