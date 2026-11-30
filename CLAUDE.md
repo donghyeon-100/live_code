@@ -2,7 +2,7 @@
 
 강사가 폴더에 저장한 코드를 학생 브라우저에 실시간으로 보여주는 읽기 전용 뷰어. 실제 수업에서 쓰고 있다.
 
-이 문서는 Windows에서 개발하던 내용을 mac으로 넘기면서 쓴 인계 문서다(2026-11-30 기준). mac에서 이어서 개발할 때 먼저 읽는다.
+이 문서는 Windows에서 개발하던 내용을 mac으로 넘기면서 쓴 인계 문서다(2026-11-30 기준). 같은 날 mac에서 돌아가게 고친 내용까지 적었다. 이어서 개발할 때 먼저 읽는다.
 
 ## 파일
 
@@ -11,6 +11,7 @@
 | `live_code.py` | 서버. 폴더 감시, HTTP, 학생 화면(HTML/CSS/JS가 `PAGE` 문자열에 통째로 들어 있음) |
 | `live_code_app.pyw` | 실행 창(tkinter). 폴더 선택, 시작/중지, 접속 주소·QR, 일시정지, 접속 학생 목록 |
 | `start_live_code.bat` | Windows용 실행 파일. `uvw`로 실행 창을 콘솔 없이 띄운다 |
+| `start_live_code.command` | mac용 실행 파일. 더블클릭하면 실행 창이 뜬다 |
 | `test_live_code.py` | 자동 테스트(unittest). 서버를 실제로 띄우는 테스트 포함 |
 
 ## 실행과 테스트
@@ -18,7 +19,7 @@
 ```sh
 uv run --no-project live_code_app.pyw            # 실행 창
 uv run --no-project live_code.py <폴더> --port 8000   # 콘솔에서 서버만
-uv run --no-project python -m unittest test_live_code # 테스트 (26개, 10초쯤)
+uv run --no-project python -m unittest test_live_code # 테스트 (27개, 10초쯤)
 ```
 
 서버를 콘솔에서 띄우면 강사용 주소(`http://localhost:8000/#admin=...`)가 출력된다. 이 주소로 열어야 일시정지와 "여기 보세요"가 보인다.
@@ -49,21 +50,28 @@ uv run --no-project python -m unittest test_live_code # 테스트 (26개, 10초�
 | 라이브러리, 저장 이력 | `%LOCALAPPDATA%\live_code` | `$XDG_CACHE_HOME/live_code` 또는 `~/.cache/live_code` |
 | 실행 창 설정(최근 폴더, 포트), 아이콘 | `%APPDATA%\live_code` | `~/.config/live_code` |
 
-## mac에서 할 일
+## mac에서 한 일 (2026-11-30)
 
-원래 mac에서 만든 도구라 서버(`live_code.py`)는 그대로 돌 것으로 보지만, **Windows에서 다시 쓴 뒤로 mac에서는 한 번도 실행하지 않았다.** 아래는 코드를 읽고 추린 것이지 확인한 것이 아니다. 먼저 테스트부터 돌려 볼 것.
+mac(Tk 9.0, uv의 Python 3.13)에서 테스트 27개가 통과하고, 실행 창을 스크립트로 몰아 공유 시작 → 창 닫기 → 다시 열기 → 크게 보기 → 잠깐 멈춤 → 종료까지 확인했다. 화면을 눈으로 보지는 못했다(아래 "직접 눌러 보지 못한 것").
 
-1. **실행 방법이 없다.** `.bat`은 Windows 전용이다. 더블클릭용 `start_live_code.command`(실행 권한 필요)나 `.app` 묶음을 만든다.
-2. **트레이 아이콘이 없다.** `Tray` 클래스는 Windows API(ctypes)로 짰고 `sys.platform == "win32"`일 때만 만든다. mac에서는 창을 닫으면 공유 중이어도 그냥 종료된다. 메뉴 막대 아이콘은 표준 라이브러리만으로는 어렵다. 대안: 닫기 대신 Dock으로 최소화(`root.iconify()`), 또는 닫을 때 "공유를 멈출까요?" 확인.
-3. **바탕화면 바로가기가 없다.** `make_shortcut()`은 PowerShell로 `.lnk`를 만든다. 버튼도 Windows에서만 보인다.
-4. **창 아이콘.** `root.iconbitmap(.ico)`는 mac에서 실패한다. 지금은 예외를 삼키고 넘어가는데, 같은 `try` 안에 있어서 문제는 없는지 확인할 것. mac용은 `iconphoto`와 PNG가 필요하다(PNG도 직접 만들어야 한다).
-5. **글꼴.** 주소 표시에 `Consolas`를 지정했다. mac에는 없으니 `Menlo` 같은 것으로 바꾼다. 기본 글꼴 크기(10)도 mac에서는 작게 보일 수 있다.
-6. **안내 문구.** cloudflared가 없을 때 `winget install Cloudflare.cloudflared`라고 나온다. mac에서는 `brew install cloudflared`.
-7. **"크게 보기".** `top.state("zoomed")`는 mac에서 실패해 1000x700 창으로 뜬다. 전체 화면으로 바꾼다.
-8. **저장 위치.** 위 표대로 `~/.cache`, `~/.config`에 저장된다. 동작에는 문제없지만 mac 관례(`~/Library/...`)로 옮길지 정한다.
-9. **방화벽.** 처음 실행할 때 mac 방화벽이 Python의 수신 연결 허용을 물을 수 있다. 허용하지 않으면 학생이 접속하지 못한다.
+| 항목 | 처리 |
+|---|---|
+| 실행 방법 | `start_live_code.command` 추가. 더블클릭하면 창을 띄우고 터미널 창은 닫아도 된다. 실행 권한(+x)이 있어야 한다 |
+| 창 닫기 | 공유 중에 닫으면 창만 숨긴다(`withdraw`). Dock 아이콘을 누르면 다시 열리고(`tk::mac::ReopenApplication`), ⌘Q는 서버까지 멈추고 끝낸다(`tk::mac::Quit`). 처음 닫을 때 한 번 안내한다 |
+| 창 아이콘 | `.ico`는 Windows 전용이라 `make_png()`로 PNG를 만들어 `iconphoto`로 넣는다. 그림은 `icon_rows()` 하나를 ICO와 PNG가 같이 쓴다 |
+| 글꼴 | 주소 글꼴을 `MONO`로 뺐다(Windows `Consolas`, mac `Menlo`). Tk 9는 mac에서도 96dpi 기준이라 글자 크기는 그대로 둔다 |
+| 크게 보기 | mac에서는 창이 뜬 뒤라야 최대화돼서 `top.update()` 뒤에 `state("zoomed")`를 부른다. 그 전에 부르면 오류 없이 작은 창으로 뜬다 |
+| 안내 문구 | cloudflared 설치 안내가 mac에서는 `brew install cloudflared`로 나온다 |
 
-두 OS에서 계속 같이 쓸 것이므로, mac용으로 고칠 때 Windows 쪽 동작을 깨지 않게 `sys.platform`으로 나눈다.
+하지 않은 것:
+
+- **메뉴 막대 아이콘.** 표준 라이브러리만으로는 만들 수 없어 Dock으로 대신했다.
+- **바탕화면 바로가기.** 버튼은 Windows에서만 보인다. mac은 `.command` 파일을 Dock이나 바탕화면에 가상본으로 두면 된다.
+- **Dock과 메뉴 막대의 이름이 "Python"으로 나온다.** `.app` 묶음을 만들어야 바뀐다.
+- **저장 위치.** `~/.cache/live_code`, `~/.config/live_code` 그대로다. mac 관례(`~/Library/...`)로 옮기지 않았다.
+- **방화벽.** 처음 실행할 때 mac 방화벽이 Python의 수신 연결 허용을 물을 수 있다. 허용하지 않으면 학생이 접속하지 못한다.
+
+두 OS에서 계속 같이 쓴다. OS별로 나뉘는 곳은 `WIN`, `MAC` 상수로 가른다. Windows 쪽 코드 경로는 건드리지 않았고, `.ico` 파일은 고치기 전과 바이트까지 같다.
 
 ## 직접 눌러 보지 못한 것
 
@@ -75,6 +83,12 @@ Windows에서도 아래는 코드와 API 호출로만 확인했다.
 - "외부 주소 만들기"(그 PC에 cloudflared가 없었다)
 - 실제 학생 기기에서 이름 입력 창이 어떻게 보이는지
 - 수십 명이 동시에 접속한 상태
+
+mac에서는 화면을 캡처할 수 없어 아래를 눈으로 확인하지 못했다(위젯 상태와 창 크기는 코드로 확인).
+
+- 실행 창의 실제 모습(글자 크기, 줄바꿈, Dock 아이콘 그림)
+- Dock 아이콘을 실제로 눌러 창을 다시 여는 것, ⌘Q(둘 다 Tk 명령을 직접 불러서 확인)
+- `start_live_code.command`를 Finder에서 더블클릭하는 것(터미널에서 실행해 창 프로세스가 뜨는 것까지 확인)
 
 ## 주의
 

@@ -6,13 +6,16 @@
 """Live Code 실행 창. 폴더를 고르고 버튼으로 공유를 켜고 끈다.
 
 실행:
-    start_live_code.bat 더블클릭
-    또는  uvw run --no-project live_code_app.pyw [폴더] [--start]
+    Windows: start_live_code.bat 더블클릭
+    mac:     start_live_code.command 더블클릭
+    또는  uv run --no-project live_code_app.pyw [폴더] [--start]
 
-같은 폴더의 live_code.py를 따로 띄워서 쓴다. 공유 중에 창을 닫으면 알림 영역 아이콘으로 숨는다.
+같은 폴더의 live_code.py를 따로 띄워서 쓴다. 공유 중에 창을 닫으면 창만 숨고 공유는 계속된다
+(Windows는 알림 영역 아이콘, mac은 Dock 아이콘으로 다시 연다).
 표준 라이브러리만 쓴다(QR 코드도 여기서 직접 만든다).
 """
 import argparse
+import base64
 import glob
 import json
 import os
@@ -29,6 +32,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
+import zlib
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
@@ -39,6 +43,9 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CONF = (Path(os.environ.get("APPDATA") or Path.home() / ".config") / "live_code" / "settings.json")
 MAX_RECENT = 8
 ICON = CONF.parent / "live_code.ico"
+ICON_PNG = CONF.parent / "live_code.png"
+WIN, MAC = sys.platform == "win32", sys.platform == "darwin"
+MONO = "Consolas" if WIN else "Menlo" if MAC else "DejaVu Sans Mono"      # 주소를 적는 고정폭 글꼴
 OK, BAD, MUTED, WARN = "#1a7f37", "#c62828", "#6b7280", "#9a6700"
 
 
@@ -287,8 +294,8 @@ def kill(proc):
 
 # ---------------------------------------------------------------- 아이콘, 바로가기, 알림 영역
 
-def make_icon(path: Path):
-    """파란 둥근 사각형에 흰 < > 를 그린 아이콘 파일을 만든다."""
+def icon_rows(size: int):
+    """파란 둥근 사각형에 흰 < > 를 그린 아이콘. 위에서부터 줄마다 (r, g, b, a) 목록으로 돌려준다."""
     def seg(u, v, ax, ay, bx, by):
         dx, dy = bx - ax, by - ay
         t = max(0.0, min(1.0, ((u - ax) * dx + (v - ay) * dy) / (dx * dx + dy * dy)))
@@ -303,21 +310,32 @@ def make_icon(path: Path):
                 seg(u, v, .58, .30, .76, .50), seg(u, v, .76, .50, .58, .70))
         return (255, 255, 255, 255) if d < 0.055 else (37, 99, 235, 255)
 
+    rows = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            acc = [0, 0, 0, 0]
+            for sy in range(3):
+                for sx in range(3):
+                    r, g, b, a = pixel((x + (sx + .5) / 3) / size, (y + (sy + .5) / 3) / size)
+                    acc[0] += r * a
+                    acc[1] += g * a
+                    acc[2] += b * a
+                    acc[3] += a
+            a = acc[3]
+            row.append((acc[0] // a, acc[1] // a, acc[2] // a, a // 9) if a else (0, 0, 0, 0))
+        rows.append(row)
+    return rows
+
+
+def make_icon(path: Path):
+    """Windows용 아이콘 파일(.ico)을 만든다."""
     images = []
     for size in (16, 24, 32, 48, 64):
         xor = bytearray()
-        for y in range(size - 1, -1, -1):            # 비트맵은 아래 줄부터 적는다
-            for x in range(size):
-                acc = [0, 0, 0, 0]
-                for sy in range(3):
-                    for sx in range(3):
-                        r, g, b, a = pixel((x + (sx + .5) / 3) / size, (y + (sy + .5) / 3) / size)
-                        acc[0] += r * a
-                        acc[1] += g * a
-                        acc[2] += b * a
-                        acc[3] += a
-                a = acc[3]
-                xor += bytes((acc[2] // a, acc[1] // a, acc[0] // a, a // 9) if a else (0, 0, 0, 0))
+        for row in reversed(icon_rows(size)):        # 비트맵은 아래 줄부터 적는다
+            for r, g, b, a in row:
+                xor += bytes((b, g, r, a))
         mask = bytes(((size + 31) // 32) * 4) * size
         images.append((size, struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, len(xor) + len(mask), 0, 0, 0, 0)
                        + bytes(xor) + mask))
@@ -329,9 +347,20 @@ def make_icon(path: Path):
     path.write_bytes(out + b"".join(dib for _, dib in images))
 
 
+def make_png(path: Path, size: int = 256):
+    """mac·리눅스 창 아이콘으로 쓸 PNG 파일을 만든다(.ico는 Windows에서만 읽힌다)."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + bytes(v for px in row for v in px) for row in icon_rows(size))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
 def make_shortcut():
     """바탕화면에 'Live Code' 바로가기를 만든다. 성공하면 만든 경로를 돌려준다."""
-    if sys.platform != "win32":
+    if not WIN:
         return None
     script = HERE / "live_code_app.pyw"
     uvw = shutil.which("uvw")
@@ -492,13 +521,25 @@ class App:
         self.tray = None
         self.told = False        # 알림 영역으로 숨는다는 안내를 한 번만 한다
         try:
-            if not ICON.is_file():
-                make_icon(ICON)
-            root.iconbitmap(str(ICON))
-            if sys.platform == "win32":
+            if WIN:
+                if not ICON.is_file():
+                    make_icon(ICON)
+                root.iconbitmap(str(ICON))
                 self.tray = Tray(ICON, "Live Code", lambda ev: self.q.put(("tray", None, ev)))
+            else:
+                if not ICON_PNG.is_file():
+                    make_png(ICON_PNG)
+                self.icon_img = tk.PhotoImage(data=base64.b64encode(ICON_PNG.read_bytes()))    # 지워지지 않게 잡아 둔다
+                root.iconphoto(True, self.icon_img)
         except (OSError, tk.TclError):
             pass
+        if MAC:
+            # 창을 숨긴 뒤 Dock 아이콘을 누르면 다시 열고, Cmd+Q는 서버까지 멈추고 끝낸다
+            try:
+                root.createcommand("tk::mac::ReopenApplication", self.show)
+                root.createcommand("tk::mac::Quit", self.quit)
+            except tk.TclError:
+                pass
         self.scale = root.winfo_fpixels("1i") / 96
         self.build(folder)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -507,6 +548,8 @@ class App:
         self.refresh()
         if autostart:
             root.after(200, self.start)
+        if MAC:
+            root.after(100, self.show)      # 터미널에서 띄우면 창이 뒤에 깔린 채 열린다
 
     # ---- 화면
     def build(self, folder):
@@ -517,7 +560,7 @@ class App:
         base.configure(size=10)
         fam = base.actual("family")
         self.f_title = tkfont.Font(family=fam, size=16, weight="bold")
-        self.f_url = tkfont.Font(family="Consolas", size=15, weight="bold")
+        self.f_url = tkfont.Font(family=MONO, size=15, weight="bold")
         st = ttk.Style()
         st.configure("Main.TButton", font=(fam, 11, "bold"), padding=(14, 7))
         st.configure("Muted.TLabel", foreground=MUTED)
@@ -599,7 +642,7 @@ class App:
         self.tun_msg = ttk.Label(row, text="", style="Muted.TLabel", wraplength=int(250 * s), justify="left")
         self.tun_msg.grid(row=0, column=1, sticky="w", padx=(10, 0))
 
-        if sys.platform == "win32":
+        if WIN:
             foot = ttk.Frame(f)
             foot.grid(row=7, column=0, sticky="e", pady=(12, 0))
             ttk.Button(foot, text="바탕화면에 바로가기 만들기", command=self.shortcut).pack()
@@ -637,7 +680,9 @@ class App:
             if self.tunnel is None:
                 self.tun_btn.configure(text="외부 주소 만들기", state="normal" if has else "disabled")
                 if not has:
-                    self.tun_msg.configure(text="cloudflared를 설치하면 쓸 수 있습니다\nwinget install Cloudflare.cloudflared")
+                    how = ("winget install Cloudflare.cloudflared" if WIN else "brew install cloudflared" if MAC
+                           else "developers.cloudflare.com 의 설치 안내 참고")
+                    self.tun_msg.configure(text="cloudflared를 설치하면 쓸 수 있습니다\n" + how)
                 elif not self.tun_msg.cget("text"):
                     self.tun_msg.configure(text="다른 네트워크의 학생도 접속할 수 있게 합니다")
             else:
@@ -786,13 +831,15 @@ class App:
         top = tk.Toplevel(self.root, bg="#fff")
         top.title("Live Code 접속 주소")
         try:
+            if MAC:
+                top.update()             # mac에서는 창이 화면에 뜬 뒤라야 최대화된다
             top.state("zoomed")
         except tk.TclError:
             top.geometry("1000x700")
         tk.Label(top, text="이 주소로 접속하세요", bg="#fff", fg="#444", font=(self.f_title.actual("family"), 22)).pack(pady=(30, 0))
         cv = tk.Canvas(top, bg="#fff", highlightthickness=0)
         cv.pack(expand=True)
-        url = tk.Label(top, text=self.url(), bg="#fff", fg="#000", font=("Consolas", 34, "bold"))
+        url = tk.Label(top, text=self.url(), bg="#fff", fg="#000", font=(MONO, 34, "bold"))
         url.pack(pady=(0, 40))
 
         def redraw(_=None):
@@ -891,16 +938,25 @@ class App:
                 self.names_box.grid_remove()
 
     def close(self):
-        """공유 중에 창을 닫으면 알림 영역으로 숨는다. 공유 중이 아니면 끝낸다."""
+        """공유 중에 창을 닫으면 창만 숨긴다(Windows는 알림 영역, mac은 Dock). 공유 중이 아니면 끝낸다."""
         if self.proc is not None and self.tray and self.tray.ok:
             self.root.withdraw()
             if not self.told:
                 self.told = True
                 self.tray.notify("Live Code", "공유는 계속됩니다. 아이콘을 누르면 창이 다시 열립니다.")
             return
+        if self.proc is not None and MAC:
+            if not self.told:
+                self.told = True
+                messagebox.showinfo("Live Code", "창을 닫아도 공유는 계속됩니다.\n\nDock의 아이콘을 누르면 창이 다시 열립니다.\n"
+                                    "완전히 끝내려면 ⌘Q를 누르세요.", parent=self.root)
+            self.root.withdraw()
+            return
         self.quit()
 
     def quit(self):
+        if not self.alive:
+            return
         self.alive = False
         self.stop()
         if self.tray:
@@ -918,7 +974,7 @@ def main():
         if not ICON.is_file():
             make_icon(ICON)
         sys.exit(0 if make_shortcut() else 1)
-    if sys.platform == "win32":
+    if WIN:
         try:
             import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)     # 고해상도 화면에서 글자가 흐려지지 않게

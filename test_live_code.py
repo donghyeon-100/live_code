@@ -197,6 +197,30 @@ class AppTest(unittest.TestCase):
             self.assertEqual(data[:6], b"\x00\x00\x01\x00\x05\x00")
             self.assertGreater(len(data), 5000)
 
+    def test_icon_png(self):
+        # mac·리눅스 창 아이콘. 조각마다 CRC가 맞아야 Tk가 읽는다
+        import struct
+        import zlib
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.png"
+            self.app.make_png(p, 32)
+            data = p.read_bytes()
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        pos, kinds, idat = 8, [], b""
+        while pos < len(data):
+            n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+            body = data[pos + 8:pos + 8 + n]
+            self.assertEqual(struct.unpack(">I", data[pos + 8 + n:pos + 12 + n])[0], zlib.crc32(kind + body) & 0xFFFFFFFF)
+            kinds.append(kind)
+            idat += body if kind == b"IDAT" else b""
+            pos += 12 + n
+        self.assertEqual(kinds, [b"IHDR", b"IDAT", b"IEND"])
+        raw = zlib.decompress(idat)
+        self.assertEqual(len(raw), 32 * (1 + 32 * 4))
+        self.assertEqual(raw[1:5], b"\x00\x00\x00\x00")                          # 모서리는 투명
+        mid = 16 * (1 + 32 * 4) + 1 + 4 * 4
+        self.assertEqual(raw[mid:mid + 4], bytes((37, 99, 235, 255)))             # 안쪽은 파란 바탕
+
 
 QR_SHA1 = "4388cbf495d75a97ace204fa19cc23403e380373"
 
