@@ -48,6 +48,10 @@ EXCLUDE_NAMES = {".env", ".DS_Store", "credentials.json", "secrets.json"}
 EXCLUDE_SUFFIX = {".pem", ".key", ".pyc", ".png", ".jpg", ".jpeg", ".gif", ".zip",
                   ".db", ".sqlite", ".pkl", ".pt", ".bin", ".ico", ".pdf"}
 MAX_BYTES = 300_000
+# 내 자료 보기에서만 주는 그림. md에 넣은 그림을 보여 주는 데 쓴다. 학생 공유에서는 여전히 주지 않는다
+IMG_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+             ".webp": "image/webp", ".svg": "image/svg+xml", ".bmp": "image/bmp"}
+IMG_MAX_BYTES = 20_000_000
 NB_MAX_BYTES = 15_000_000   # 노트북은 출력 이미지 때문에 크다
 MAX_HITS = 200
 
@@ -221,6 +225,33 @@ def safe_path(rel: str):
     if any(part in EXCLUDE_DIRS for part in parts[:-1]) or not name_ok(p.name):
         return None
     return p
+
+
+def image_path(rel: str, name: str = ""):
+    """md에 넣은 그림 파일을 찾는다. 공유 폴더 밖, 제외 폴더, 그림이 아닌 파일은 주지 않는다."""
+    def ok(p):
+        try:
+            p = p.resolve()
+        except (OSError, ValueError):
+            return None
+        if ROOT not in p.parents or p.suffix.lower() not in IMG_TYPES or not p.is_file():
+            return None
+        if any(part in EXCLUDE_DIRS for part in p.relative_to(ROOT).parts[:-1]):
+            return None
+        return p
+
+    name = name.replace("\\", "/")
+    for cand in (rel, name.lstrip("/")):          # 문서 기준 경로, 그다음 폴더 맨 위 기준 경로
+        hit = ok(ROOT / cand) if cand else None
+        if hit:
+            return hit
+    base = os.path.basename(name or rel)          # 옵시디언은 파일 이름만 적어도 보관함 어디서든 찾는다
+    if os.path.splitext(base)[1].lower() in IMG_TYPES:
+        for d, dirs, files in os.walk(ROOT):
+            dirs[:] = [x for x in dirs if x not in EXCLUDE_DIRS]
+            if base in files:
+                return ok(Path(d) / base)
+    return None
 
 
 def decode(data: bytes):
@@ -975,6 +1006,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"versions": vs})
         if route == "/api/blob":
             return self.blob(arg("h"), arg("path"))
+        if route == "/api/img" and PRIVATE:
+            return self.img(arg("path"), arg("name"))
         if route == "/api/raw":
             return self.raw(arg("path"))
         if route == "/api/zip":
@@ -1102,6 +1135,18 @@ class Handler(BaseHTTPRequestHandler):
         if b is None:
             return self.not_found()
         self.send(200, b[1], b[0], cache="public, max-age=31536000, immutable",
+                  headers=(("X-Content-Type-Options", "nosniff"),
+                           ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")))
+
+    def img(self, rel, name):
+        p = image_path(rel, name)
+        try:
+            if p is None or p.stat().st_size > IMG_MAX_BYTES:
+                return self.not_found()
+            data = p.read_bytes()
+        except OSError:
+            return self.not_found()
+        self.send(200, data, IMG_TYPES[p.suffix.lower()], cache="private, max-age=60",
                   headers=(("X-Content-Type-Options", "nosniff"),
                            ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")))
 
@@ -1341,6 +1386,15 @@ pre.out,pre.plain{white-space:pre-wrap;word-break:break-word}
 .cell.md img{max-width:100%;height:auto}
 .cell.md a{color:var(--acc)}
 .cell.md blockquote{margin:.4em 0;padding-left:12px;border-left:3px solid var(--line);color:var(--mut)}
+.callout{--co:#4c8dff;margin:.6em 0;border:1px solid var(--line);border-left:4px solid var(--co);border-radius:6px;background:color-mix(in srgb,var(--co) 7%,transparent)}
+.co-g{--co:#8b949e}.co-c{--co:#39c5cf}.co-p{--co:#a371f7}.co-k{--co:#3fb950}.co-w{--co:#d29922}.co-r{--co:#f85149}
+.co-t{padding:6px 12px;font-weight:600;color:var(--co)}
+summary.co-t{cursor:pointer}
+.co-t a{color:inherit}
+.co-b{padding:0 12px 6px}
+.co-b>:first-child{margin-top:0}
+.co-b>:last-child{margin-bottom:0}
+.callout:not([open])>.co-b:empty{display:none}
 .katex-display{overflow-x:auto;overflow-y:hidden;padding:2px 0}
 #nb table{border-collapse:collapse;font-size:12.5px;margin:.4em 0}
 #nb th,#nb td{padding:4px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
@@ -1581,10 +1635,51 @@ function texHtml(tex,disp){
   if(window.katex){try{return katex.renderToString(tex,{displayMode:disp,throwOnError:false})}catch(e){}}
   return esc(disp?'$$'+tex+'$$':'$'+tex+'$');
 }
+// 옵시디언 문법 ![[그림|설명]], [[문서|이름]]을 보통 마크다운으로 바꾼다
+const IMG_EXT=/\.(png|jpe?g|gif|webp|svg|bmp)$/i;
+const obs=s=>s.replace(/(!?)\[\[([^\[\]\n]+?)\]\]/g,(m,bang,body)=>{
+  const k=body.search(/\\?\|/),t=(k<0?body:body.slice(0,k)).trim(),label=k<0?'':body.slice(k).replace(/^\\?\|/,'').trim();
+  if(!t)return m;
+  const dest='<'+t.replace(/[<>]/g,'')+'>';
+  if(bang&&IMG_EXT.test(t))return '!['+(/^\d+(x\d+)?$/.test(label)?'':label)+']('+dest+')';
+  return '['+(label||t.replace(/^.*\//,''))+']('+dest+')';
+});
+const CO={note:'b',info:'b',todo:'b',notion:'g',quote:'g',cite:'g',abstract:'c',summary:'c',tldr:'c',theory:'p',example:'p',
+  tip:'k',hint:'k',important:'k',success:'k',check:'k',done:'k',answer:'k',question:'w',help:'w',faq:'w',warning:'w',caution:'w',
+  attention:'w',failure:'r',fail:'r',missing:'r',danger:'r',error:'r',bug:'r'};
+// > [!note] 제목 꼴의 인용문을 상자로 바꾼다. 뒤에 -가 붙으면 접힌 채로, +면 펼친 채로 접을 수 있게 한다
+function callouts(el){
+  el.querySelectorAll('blockquote').forEach(q=>{
+    const p=q.firstElementChild;
+    if(!p||p.tagName!=='P')return;
+    const m=/^\s*\[!([\w-]+)\]([-+]?)[ \t]*([^\n]*)(?:\n([\s\S]*))?$/.exec(p.innerHTML);
+    if(!m)return;
+    const kind=m[1].toLowerCase(),box=document.createElement(m[2]?'details':'div'),
+      head=document.createElement(m[2]?'summary':'div'),body=document.createElement('div');
+    box.className='callout co-'+(CO[kind]||'b');if(m[2]==='+')box.open=true;
+    head.className='co-t';head.innerHTML=m[3].trim()||esc(kind[0].toUpperCase()+kind.slice(1));
+    body.className='co-b';
+    if(m[4]&&m[4].trim())p.innerHTML=m[4];else p.remove();
+    body.append(...q.childNodes);
+    if(!body.children.length)body.textContent='';
+    box.append(head,body);q.replaceWith(box);
+  });
+}
+const relUrl=u=>!!u&&!/^([a-z][a-z0-9+.-]*:|\/|#)/i.test(u);
+function resolveRel(base,u){      // base 문서가 있는 폴더를 기준으로 상대 경로를 푼다
+  try{u=decodeURIComponent(u)}catch(e){}
+  const out=base.split('/').slice(0,-1);
+  u.replace(/\\/g,'/').split('#')[0].split('/').forEach(p=>{if(p==='..')out.pop();else if(p&&p!=='.')out.push(p)});
+  return out.join('/');
+}
+function findDoc(u){              // 링크가 가리키는 문서가 이 폴더 안에 있으면 그 경로를 준다
+  const p=resolveRel(cur,u),name=p.split('/').pop();
+  return [p,p+'.md',p+'.ipynb'].find(x=>x in mt)||Object.keys(mt).find(k=>[name,name+'.md'].includes(k.split('/').pop()));
+}
 function mdHtml(s){
   if(!(window.marked&&window.DOMPurify))return null;
   const math=[];
-  const src=s.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)/).map((part,i)=>i%2?part:part.replace(MATH_RE,(m,d1,d2,env,_n,i1,i2)=>{
+  const src=s.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)/).map((part,i)=>i%2?part:obs(part).replace(MATH_RE,(m,d1,d2,env,_n,i1,i2)=>{
     const disp=d1!=null||d2!=null||env!=null;
     math.push([env!=null?env:(d1??d2??i1??i2),disp]);
     return (disp?'\n\n':'')+''+(math.length-1)+''+(disp?'\n\n':'');
@@ -1594,7 +1689,18 @@ function mdHtml(s){
 }
 // 그려진 뒤 손보는 것: 링크는 새 탭으로, ```python 같은 코드 블록은 언어에 맞게 색칠
 function polish(el){
-  el.querySelectorAll('a[href]').forEach(a=>{a.target='_blank';a.rel='noopener noreferrer'});
+  callouts(el);
+  el.querySelectorAll('a[href]').forEach(a=>{
+    const u=a.getAttribute('href'),hit=cur&&relUrl(u)?findDoc(u):null;
+    if(hit){a.title=hit;a.onclick=e=>{e.preventDefault();setFollow(false);load(hit)}}    // 같은 폴더 안의 문서는 여기서 연다
+    else{a.target='_blank';a.rel='noopener noreferrer'}
+  });
+  if(priv&&cur)el.querySelectorAll('img').forEach(im=>{      // md에 넣은 그림은 내 자료 보기에서만 보인다
+    const u=im.getAttribute('src');
+    if(!relUrl(u))return;
+    let name=u;try{name=decodeURIComponent(u)}catch(e){}
+    im.loading='lazy';im.src='/api/img?path='+enc(resolveRel(cur,u))+'&name='+enc(name);
+  });
   if(!window.hljs)return;
   el.querySelectorAll('pre code[class*="language-"]').forEach(c=>{
     const lang=(/language-([\w+#-]+)/.exec(c.className)||[])[1];
@@ -2190,9 +2296,10 @@ def main(argv=None):
 def serve_private(a, port: int):
     """내 자료 보기. 127.0.0.1에만 열어서 다른 PC에서는 접속 자체가 되지 않는다.
     저장 이력을 디스크에 남기지 않고, 파일은 열 때만 읽고, 메모리에 쌓는 양도 작게 잡는다."""
-    global PAGE_RAW, PAGE_GZ, HIST_MAX_BYTES, BLOB_MAX_BYTES, MAX_VERSIONS
+    global PAGE_RAW, PAGE_GZ, HIST_MAX_BYTES, BLOB_MAX_BYTES, MAX_VERSIONS, MAX_BYTES
     import webbrowser
     HIST_MAX_BYTES, BLOB_MAX_BYTES, MAX_VERSIONS = 20_000_000, 40_000_000, 2
+    MAX_BYTES = 2_000_000        # 교안 md는 300KB를 넘는 것이 많다. 학생 공유의 상한은 그대로 둔다
     server, port = open_private(a, port)
     url = f"http://localhost:{port}"
     if server is None:

@@ -296,6 +296,11 @@ class ServerTest(unittest.TestCase):
             time.sleep(0.1)
         raise AssertionError(msg)
 
+    def test_no_images_for_students(self):
+        (self.root / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(self.get("/api/img?path=pic.png")[0], 404)
+        self.assertEqual(self.get("/api/raw?path=pic.png")[0], 404)
+
     def write(self, text, name="src/app.py"):
         time.sleep(0.05)
         (self.root / name).write_text(text, encoding="utf-8")
@@ -445,6 +450,23 @@ class PrivateTest(unittest.TestCase):
     def test_3_no_history_on_disk(self):
         self.assertEqual(self.req("/api/doc?path=unit/plan.md")[0], 200)
         self.assertFalse((self.data / "history").exists())
+
+    def test_35_images(self):
+        # md에 넣은 그림은 내 자료 보기에서만 준다
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 20
+        (self.root / "unit" / "img").mkdir()
+        (self.root / "unit" / "img" / "a.png").write_bytes(png)
+        (self.root / ".git").mkdir()
+        (self.root / ".git" / "x.png").write_bytes(png)
+        (self.root.parent / "out.png").write_bytes(png)
+        code, raw = self.req("/api/img?path=unit/img/a.png")
+        self.assertEqual((code, raw), (200, png))
+        self.assertEqual(self.req("/api/img?path=nowhere/a.png&name=a.png")[1], png)     # 파일 이름만으로도 찾는다
+        self.assertEqual(self.req("/api/img?path=../out.png")[0], 404)                  # 폴더 밖
+        self.assertEqual(self.req("/api/img?path=x&name=../out.png")[0], 404)
+        self.assertEqual(self.req("/api/img?path=.git/x.png")[0], 404)                  # 제외 폴더
+        self.assertEqual(self.req("/api/img?path=unit/plan.md")[0], 404)                # 그림이 아닌 파일
+        self.assertEqual(self.req("/api/raw?path=unit/img/a.png")[0], 404)              # 다른 길로는 여전히 안 준다
 
     def test_4_share_refused(self):
         # 내 자료로 쓰는 폴더, 그 안쪽, 그 바깥쪽 모두 학생 공유로는 열리지 않는다
