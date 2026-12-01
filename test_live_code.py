@@ -456,6 +456,38 @@ class PrivateTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("내 자료 보기", r.stderr.decode("utf-8"))
 
+    def folder(self, body):
+        code, raw = self.req("/api/folder", {"X-Live-Code": "1"}, json.dumps(body).encode())
+        self.assertEqual(code, 200)
+        return json.loads(raw)
+
+    def test_4b_switch_folder(self):
+        other = self.root.parent / "notes2"
+        other.mkdir()
+        (other / "b.md").write_text("# 둘째\n", encoding="utf-8")
+        self.assertEqual(self.req("/api/folder", data=b'{"path":"x"}')[0], 403)     # 머리말 없이는 못 바꾼다
+        d = self.folder({"path": str(other)})                # 연 적 없는 폴더는 화면에서 바로 열 수 없다
+        self.assertEqual(d["current"], str(self.root))
+        self.assertTrue(d["msg"])
+        conf = self.data / "private.json"
+        conf.write_text(json.dumps({"folder": str(self.root), "recent": [str(self.root), str(other)]}), encoding="utf-8")
+        d = self.folder({"path": str(other)})
+        self.assertEqual(d["current"], str(other))
+        self.assertEqual([r["path"] for r in d["recent"]], [str(other), str(self.root)])
+        files = [f[0] for f in json.loads(self.req("/api/state")[1])["files"]]
+        self.assertEqual(files, ["b.md"])
+        self.assertEqual(self.req("/api/doc?path=unit/plan.md")[0], 404)            # 앞 폴더의 파일은 더 이상 주지 않는다
+        self.assertEqual(self.req("/api/doc?path=b.md")[0], 200)
+        # 열었던 폴더는 모두 학생 공유가 막힌다
+        r = subprocess.run([sys.executable, str(HERE / "live_code.py"), str(self.root), "--port", str(free_port()),
+                            "--data-dir", str(self.data)], env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                           capture_output=True, timeout=20)
+        self.assertNotEqual(r.returncode, 0)
+        d = self.folder({"forget": str(other)})              # 보고 있는 폴더는 목록에서 못 지운다
+        self.assertIn(str(other), [r["path"] for r in d["recent"]])
+        d = self.folder({"forget": str(self.root)})
+        self.assertEqual([r["path"] for r in d["recent"]], [str(other)])
+
     def test_5_quit(self):
         self.assertEqual(self.req("/api/quit", data=b"{}")[0], 403)     # 머리말 없이는 끝낼 수 없다
         self.assertIsNone(self.proc.poll())

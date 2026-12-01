@@ -100,6 +100,7 @@ lib_cache = {}                   # 경로 -> (bytes, gzip)
 lib_failed = {}                  # 경로 -> 마지막으로 실패한 시각
 
 zip_lock = threading.Lock()
+pick_lock = threading.Lock()     # 폴더 고르기 창은 한 번에 하나만
 zip_cache = {"version": None, "path": None}
 zip_trash = []
 
@@ -958,6 +959,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(body)
         if route == "/api/admin":
             return self.send_json({"ok": self.is_admin()})
+        if route == "/api/folders" and PRIVATE:
+            return self.send_json(self.folders())
         if route == "/api/viewers":
             if not self.is_admin():
                 return self.send(403, "forbidden")
@@ -1005,9 +1008,11 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
         except ValueError:
             body = {}
+        route = urlparse(self.path).path
+        if PRIVATE and route == "/api/folder" and self.headers.get("X-Live-Code") == "1" and isinstance(body, dict):
+            return self.folder(body)
         if not self.is_admin() or not isinstance(body, dict):
             return self.send(403, "forbidden")
-        route = urlparse(self.path).path
         if route == "/api/pause":
             with cond:
                 state["paused"] = bool(body.get("on"))
@@ -1023,6 +1028,41 @@ class Handler(BaseHTTPRequestHandler):
                 bump()
             return self.send_json({"point": state["point"]})
         self.not_found()
+
+    def folders(self, msg=""):
+        cur = str(ROOT)
+        seen = dict.fromkeys([cur] + [str(f) for f in private_folders()])
+        return {"current": cur, "msg": msg,
+                "recent": [{"path": f, "name": Path(f).name or f, "parent": str(Path(f).parent),
+                            "ok": f == cur or Path(f).is_dir()} for f in seen]}
+
+    def folder(self, body):
+        """내 자료 보기에서 폴더를 바꾸거나, 새로 고르거나, 목록에서 지운다."""
+        known = [f for f in private_folders()]
+        if body.get("forget"):
+            gone = Path(str(body["forget"]))
+            if gone != ROOT:
+                save_private([f for f in known if f != gone])
+            return self.send_json(self.folders())
+        if body.get("pick"):
+            if not pick_lock.acquire(blocking=False):
+                return self.send_json(self.folders("폴더 고르기 창이 이미 열려 있습니다"))
+            try:
+                path = tk_ask(ASK_FOLDER)
+            finally:
+                pick_lock.release()
+            if not path:
+                return self.send_json(self.folders())
+            new = Path(path).expanduser().resolve()
+        else:
+            new = Path(str(body.get("path") or ""))
+            if new not in known:                  # 화면에서는 목록에 있는 폴더로만 바꿀 수 있다
+                return self.send_json(self.folders("목록에 없는 폴더입니다"))
+        if not new.is_dir():
+            return self.send_json(self.folders("폴더를 찾을 수 없습니다"))
+        if new != ROOT:
+            switch_root(new)
+        self.send_json(self.folders())
 
     def current(self, rel):
         with cond:
@@ -1220,13 +1260,14 @@ header{display:flex;align-items:center;gap:6px;height:44px;padding:0 10px;border
 #crumb b{color:var(--fg)}
 #when{color:var(--mut);font-size:12px;border-color:transparent;padding:0 6px;display:none}
 #when:hover{border-color:var(--line)}
-#priv,#quit,#privnote{display:none}
+#priv,#quit,#privnote,#fold{display:none}
 body.private{--acc:#e8a13a;--accbg:#e8a13a22;border-top:4px solid var(--acc)}
 :root[data-theme=light] body.private{--acc:#b45309;--accbg:#b453091a}
 body.private #viewers,body.private #me,body.private #join,body.private #follow,body.private #pause{display:none!important}
 body.private #priv{display:inline-block;color:var(--acc);border:1px solid var(--acc);background:var(--accbg);border-radius:999px;padding:1px 10px;font-size:12px;font-weight:600;white-space:nowrap;flex-shrink:0}
 body.private #privnote{display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-body.private #quit{display:inline-block}
+body.private #quit,body.private #fold{display:inline-block}
+.mi.gone span{color:var(--mut);text-decoration:line-through}
 body.private .brand .name::before{content:"내 자료 · ";color:var(--acc)}
 #pchip{display:none;color:var(--warn);border:1px solid var(--warn);border-radius:999px;padding:1px 10px;font-size:12px;white-space:nowrap;flex-shrink:0}
 body.paused #pchip{display:inline-block}
@@ -1340,7 +1381,7 @@ pre.out,pre.plain{white-space:pre-wrap;word-break:break-word}
   <div class="brand"><span class="dot" id="dot"></span><span class="name" id="root">Live Code</span><span class="conn" id="conn"></span></div>
   <div class="search"><input id="q" placeholder="파일·내용 검색  (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="파일·내용 검색"><b id="qx">✕</b></div>
   <div id="nav"></div>
-  <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button><span id="privnote">학생에게 공유되지 않습니다</span><button id="quit" title="내 자료 보기를 끝냅니다">끝내기</button></div>
+  <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button><span id="privnote" title="이 PC의 브라우저에서만 열립니다">학생에게 공유 안 됨</span><button id="fold" title="볼 폴더를 바꿉니다">폴더 바꾸기</button><button id="quit" title="내 자료 보기를 끝냅니다">끝내기</button></div>
 </aside>
 <div id="grip" title="끌어서 폭 조절"></div>
 <div id="shade"></div>
@@ -1914,6 +1955,25 @@ $('quit').onclick=async()=>{
   if(es)es.close();
   document.body.innerHTML='<div style="margin:auto;color:var(--mut)">내 자료 보기를 끝냈습니다. 이 탭은 닫아도 됩니다.</div>';
 };
+async function folderMenu(){
+  let d;try{d=await (await fetch('/api/folders')).json()}catch(e){return}
+  const rows=d.recent.map(f=>{
+    const on=f.path===d.current;
+    return `<div class="mi${on?' on':''}${f.ok?'':' gone'}" data-f="${esc(f.path)}" title="${esc(f.path)}"><b class="ck">${on?'✓':''}</b><span>${esc(f.name)}</span><i>${esc(f.parent.split(/[\\/]/).filter(Boolean).pop()||'')}</i>${on?'':`<button data-x="${esc(f.path)}" title="이 목록에서만 지웁니다. 폴더는 그대로 있습니다">지우기</button>`}</div>`}).join('');
+  pop($('fold'),'<div class="ph">볼 폴더</div>'+rows+'<div class="mi" data-pick="1"><b class="ck"></b><span>다른 폴더 고르기…</span></div>',async e=>{
+    const x=e.target.closest('[data-x]'),m=e.target.closest('.mi');
+    if(!m)return;
+    if(!x&&m.dataset.f===d.current)return closePop();
+    const body=x?{forget:x.dataset.x}:m.dataset.pick?{pick:true}:{path:m.dataset.f};
+    if(!x)closePop();
+    let r=null;
+    try{r=await (await fetch('/api/folder',{method:'POST',headers:{'X-Live-Code':'1','Content-Type':'application/json'},body:JSON.stringify(body)})).json()}catch(e){}
+    if(x)return folderMenu();
+    if(r&&r.msg)alert(r.msg);
+    if(r&&r.current!==d.current)location.reload();
+  });
+}
+$('fold').onclick=()=>popFor===$('fold')?closePop():folderMenu();
 if(priv){setFollow(false);document.title=APP}
 (async()=>{
   if(adm){try{isAdmin=!!(await (await fetch('/api/admin',{headers:ah()})).json()).ok}catch(e){}}
@@ -1983,21 +2043,48 @@ def private_conf() -> Path:
     return DATA_DIR / "private.json"
 
 
-def private_folder():
-    """내 자료 보기로 마지막에 연 폴더. 학생 공유에서 이 폴더를 막는 데도 쓴다."""
+MAX_PRIVATE = 12                 # 내 자료 보기가 기억하는 폴더 수
+
+
+def private_folders():
+    """내 자료 보기로 열었던 폴더들. 가장 최근 것이 앞이다. 학생 공유에서 이 폴더들을 막는 데도 쓴다."""
     try:
-        d = json.loads(private_conf().read_text(encoding="utf-8")).get("folder")
-        return Path(d) if d else None
-    except (OSError, ValueError, AttributeError):
-        return None
+        d = json.loads(private_conf().read_text(encoding="utf-8"))
+        seen = [d.get("folder")] + list(d.get("recent") or [])
+        return [Path(x) for x in dict.fromkeys(x for x in seen if isinstance(x, str) and x)]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def save_private(folders):
+    folders = [str(f) for f in folders][:MAX_PRIVATE]
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        private_conf().write_text(json.dumps({"folder": folders[0] if folders else "", "recent": folders},
+                                             ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def remember_private(root: Path):
-    try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        private_conf().write_text(json.dumps({"folder": str(root)}, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    save_private([root] + [f for f in private_folders() if f != root])
+
+
+def switch_root(new: Path):
+    """내 자료 보기에서 보는 폴더를 바꾼다. 읽어 둔 것을 모두 버리고 새 폴더를 훑는다."""
+    global ROOT, hist_bytes, blob_bytes
+    with load_lock, hist_lock:
+        ROOT = new
+        hist.clear()
+        blobs.clear()
+        hist_bytes = blob_bytes = 0
+    files, dirs = scan()
+    with cond:
+        state["files"], state["dirs"], state["last"], state["point"] = files, dirs, None, None
+        state["version"] += 1
+        log.append((state["version"], [], True))
+        cond.notify_all()
+    remember_private(new)
 
 
 def running_private(port: int):
@@ -2052,7 +2139,7 @@ def main(argv=None):
     DATA_DIR = Path(a.data_dir).expanduser().resolve() if a.data_dir else default_data_dir()
     folder = a.folder
     if PRIVATE and not folder:
-        last = None if a.pick else private_folder()
+        last = None if a.pick else next(iter(private_folders()), None)
         folder = str(last) if last and last.is_dir() else tk_ask(ASK_FOLDER)
         if not folder:
             raise SystemExit("폴더를 고르지 않았습니다.")
@@ -2064,8 +2151,8 @@ def main(argv=None):
     port = a.port or (PRIV_PORT if PRIVATE else 8000)
     if PRIVATE:
         return serve_private(a, port)
-    mine = private_folder()
-    if mine and (mine == ROOT or mine in ROOT.parents or ROOT in mine.parents):
+    mine = next((f for f in private_folders() if f == ROOT or f in ROOT.parents or ROOT in f.parents), None)
+    if mine:
         # 실수로 강사 자료를 학생에게 여는 일을 막는다
         raise SystemExit(f"'내 자료 보기'로 쓰는 폴더({mine})와 겹쳐서 학생에게 공유하지 않습니다. 다른 폴더를 고르세요.")
     ADMIN = os.environ.get("LIVE_CODE_ADMIN") or secrets.token_urlsafe(9)
