@@ -2110,6 +2110,14 @@ def default_data_dir() -> Path:
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128     # 학생들이 한꺼번에 접속해도 연결이 거절되지 않게
+    # 윈도우에서는 SO_REUSEADDR가 켜져 있으면 이미 쓰는 포트에도 또 열린다. 그러면 같은 포트에
+    # 서버가 여러 개 겹쳐 떠서 "이미 떠 있으면 그 화면을 다시 연다"가 동작하지 않는다
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def handle_error(self, request, client_address):
         import sys
