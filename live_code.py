@@ -1305,7 +1305,12 @@ header{display:flex;align-items:center;gap:6px;height:44px;padding:0 10px;border
 #crumb b{color:var(--fg)}
 #when{color:var(--mut);font-size:12px;border-color:transparent;padding:0 6px;display:none}
 #when:hover{border-color:var(--line)}
-#priv,#quit,#privnote,#fold{display:none}
+#priv,#quit,#privnote,#fold,#collapse{display:none}
+body.private .search{display:flex;gap:6px}
+body.private .search input{flex:1;min-width:0}
+body.private .search b{right:56px}
+body.private #collapse{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;color:var(--mut)}
+body.private #collapse:hover{color:var(--fg)}
 body.private{--acc:#e8a13a;--accbg:#e8a13a22;border-top:4px solid var(--acc)}
 :root[data-theme=light] body.private{--acc:#b45309;--accbg:#b453091a}
 body.private #viewers,body.private #me,body.private #join,body.private #follow,body.private #pause{display:none!important}
@@ -1433,7 +1438,7 @@ summary.co-t{cursor:pointer}
 </style></head><body>
 <aside>
   <div class="brand"><span class="dot" id="dot"></span><span class="name" id="root">Live Code</span><span class="conn" id="conn"></span></div>
-  <div class="search"><input id="q" placeholder="파일·내용 검색  (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="파일·내용 검색"><b id="qx">✕</b></div>
+  <div class="search"><input id="q" placeholder="파일·내용 검색  (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="파일·내용 검색"><b id="qx">✕</b><button class="icon" id="collapse" title="열린 폴더 모두 접기" aria-label="열린 폴더 모두 접기"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5l4 4 4-4M4 13.5l4-4 4 4"/></svg></button></div>
   <div id="nav"></div>
   <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button><span id="privnote" title="이 PC의 브라우저에서만 열립니다">학생에게 공유 안 됨</span><button id="fold" title="볼 폴더를 바꿉니다">폴더 바꾸기</button><button id="quit" title="내 자료 보기를 끝냅니다">끝내기</button></div>
 </aside>
@@ -1503,7 +1508,9 @@ function setWrap(v){wrap=v;$('code').classList.toggle('wrap',v);store.set('wrap'
 function setFollow(v){follow=v;$('follow').classList.toggle('on',v);if(v)hidePill()}
 function hidePill(){$('pill').style.display='none';pillPath=null;pillPoint=false}
 function showPill(path,text,pt){pillPath=path;pillPoint=!!pt;$('pill').textContent=text;$('pill').style.display='block'}
-function saveClosed(){store.set('closed',JSON.stringify([...closed].slice(0,500)))}
+function saveClosed(){store.set('closed',JSON.stringify([...closed].slice(0,5000)))}
+// 파일 탐색기에서 열려 있는 폴더를 한 번에 모두 접는다 (내 자료 보기에서만 버튼이 보인다)
+function collapseAll(){S.dirs.forEach(d=>closed.add(d));saveClosed();renderNav();$('nav').scrollTop=0}
 
 function pop(btn,html,onclick){
   const p=$('pop');p.innerHTML=html;p.style.display='block';popFor=btn;p.onclick=onclick;
@@ -2079,6 +2086,7 @@ async function folderMenu(){
     if(r&&r.current!==d.current)location.reload();
   });
 }
+$('collapse').onclick=collapseAll;
 $('fold').onclick=()=>popFor===$('fold')?closePop():folderMenu();
 if(priv){setFollow(false);document.title=APP}
 (async()=>{
