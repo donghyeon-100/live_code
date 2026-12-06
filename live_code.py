@@ -883,6 +883,67 @@ def clean_zips(everything=False):
             zip_trash.remove(p)
 
 
+git_lock = threading.Lock()
+
+
+def git_run(*args, timeout=90):
+    """보고 있는 폴더에서 git을 돌린다. (종료 코드, 출력)을 돌려주고 git이 없으면 코드가 None이다."""
+    import subprocess
+    # 로그인 창이 뜨면 아무도 못 보는 곳에서 멈춰 있게 된다. 묻지 말고 실패하게 한다
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", LC_ALL="C")
+    try:
+        r = subprocess.run(["git", "-C", str(ROOT), "-c", "core.quotepath=false", *args], capture_output=True,
+                           timeout=timeout, env=env, stdin=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except FileNotFoundError:
+        return None, ""
+    except subprocess.TimeoutExpired:
+        return -1, "시간이 너무 오래 걸려 멈췄습니다."
+    except OSError as e:
+        return -1, str(e)
+    return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace").strip()
+
+
+def git_info():
+    """보고 있는 폴더가 git 저장소인지. 저장소일 때만 화면에 "자료 받기"가 보인다."""
+    code, out = git_run("rev-parse", "--abbrev-ref", "HEAD", timeout=10)
+    return {"repo": code == 0, "branch": out.splitlines()[-1] if code == 0 and out else ""}
+
+
+def git_pull():
+    """보고 있는 폴더에서 git pull을 한다. 내 것을 덮어쓰지 않도록 빨리 감기(--ff-only)만 한다."""
+    if not git_lock.acquire(blocking=False):
+        return {"ok": False, "msg": "이미 받는 중입니다."}
+    try:
+        code, before = git_run("rev-parse", "HEAD", timeout=10)
+        if code is None:
+            return {"ok": False, "msg": "이 PC에 git이 설치되어 있지 않습니다."}
+        if code != 0:
+            return {"ok": False, "msg": "이 폴더는 git 저장소가 아닙니다."}
+        code, out = git_run("pull", "--ff-only")
+        if code != 0:
+            low = out.lower()
+            if "overwritten" in low or "local changes" in low:
+                why = "이 PC에서 고친 파일이 받을 내용과 겹칩니다. 고친 내용을 정리한 뒤 다시 받으세요."
+            elif "fast-forward" in low or "diverg" in low:
+                why = "이 PC에만 있는 커밋이 있어 그대로 받을 수 없습니다. git에서 직접 합쳐야 합니다."
+            elif "could not resolve host" in low or "unable to access" in low or "timed out" in low:
+                why = "저장소에 연결하지 못했습니다. 인터넷 연결을 확인하세요."
+            elif "authentication" in low or "terminal prompts disabled" in low or "permission denied" in low:
+                why = "로그인이 필요합니다. 터미널에서 git pull을 한 번 해서 로그인해 두세요."
+            else:
+                why = "받지 못했습니다."
+            return {"ok": False, "msg": why, "detail": out[-600:]}
+        _, after = git_run("rev-parse", "HEAD", timeout=10)
+        if after == before:
+            return {"ok": True, "msg": "이미 최신입니다.", "files": []}
+        _, names = git_run("diff", "--name-only", before, after, timeout=20)
+        files = [n for n in names.splitlines() if n]
+        return {"ok": True, "msg": f"파일 {len(files)}개를 받았습니다.", "files": files[:30], "more": max(0, len(files) - 30)}
+    finally:
+        git_lock.release()
+
+
 def viewer_list():
     with cond:
         return sorted(({"name": v["name"], "ip": v["ip"], "since": int(v["since"] * 1000)} for v in viewers.values()),
@@ -992,6 +1053,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": self.is_admin()})
         if route == "/api/folders" and PRIVATE:
             return self.send_json(self.folders())
+        if route == "/api/git" and PRIVATE:
+            return self.send_json(git_info())
         if route == "/api/viewers":
             if not self.is_admin():
                 return self.send(403, "forbidden")
@@ -1044,6 +1107,8 @@ class Handler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         if PRIVATE and route == "/api/folder" and self.headers.get("X-Live-Code") == "1" and isinstance(body, dict):
             return self.folder(body)
+        if PRIVATE and route == "/api/git/pull" and self.headers.get("X-Live-Code") == "1":
+            return self.send_json(git_pull())     # 화면의 "자료 받기"
         if not self.is_admin() or not isinstance(body, dict):
             return self.send(403, "forbidden")
         if route == "/api/pause":
@@ -1305,7 +1370,11 @@ header{display:flex;align-items:center;gap:6px;height:44px;padding:0 10px;border
 #crumb b{color:var(--fg)}
 #when{color:var(--mut);font-size:12px;border-color:transparent;padding:0 6px;display:none}
 #when:hover{border-color:var(--line)}
-#priv,#quit,#privnote,#fold,#collapse{display:none}
+#priv,#quit,#privnote,#fold,#collapse,#gitpull{display:none}
+body.private .foot{flex-wrap:wrap}
+body.private.git #privnote{flex-basis:100%}
+body.private.git #gitpull{display:inline-block}
+.gitout{max-width:300px;white-space:pre-wrap;word-break:break-all;font-family:var(--mono);font-size:11px;color:var(--mut);padding:4px 10px 6px}
 body.private .search{display:flex;gap:6px}
 body.private .search input{flex:1;min-width:0}
 body.private .search b{right:56px}
@@ -1440,7 +1509,7 @@ summary.co-t{cursor:pointer}
   <div class="brand"><span class="dot" id="dot"></span><span class="name" id="root">Live Code</span><span class="conn" id="conn"></span></div>
   <div class="search"><input id="q" placeholder="파일·내용 검색  (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="파일·내용 검색"><b id="qx">✕</b><button class="icon" id="collapse" title="열린 폴더 모두 접기" aria-label="열린 폴더 모두 접기"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5l4 4 4-4M4 13.5l4-4 4 4"/></svg></button></div>
   <div id="nav"></div>
-  <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button><span id="privnote" title="이 PC의 브라우저에서만 열립니다">학생에게 공유 안 됨</span><button id="fold" title="볼 폴더를 바꿉니다">폴더 바꾸기</button><button id="quit" title="내 자료 보기를 끝냅니다">끝내기</button></div>
+  <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button><span id="privnote" title="이 PC의 브라우저에서만 열립니다">학생에게 공유 안 됨</span><button id="gitpull" title="이 폴더에서 git pull을 해서 최신 자료를 받습니다">자료 받기</button><button id="fold" title="볼 폴더를 바꿉니다">폴더 바꾸기</button><button id="quit" title="내 자료 보기를 끝냅니다">끝내기</button></div>
 </aside>
 <div id="grip" title="끌어서 폭 조절"></div>
 <div id="shade"></div>
@@ -1921,7 +1990,7 @@ async function onFiles(d){
   if(d.init){if(cur&&!curV&&doc&&mt[cur]!==doc.mt)return load(cur,{keep:true});return renderNav()}
   if(!ch.length)return renderNav();
   if(follow&&d.last)return load(d.last,{keep:true,reveal:true});
-  if(d.last&&(d.last!==cur||curV))showPill(d.last,'강사가 수정 중: '+d.last+'  →');
+  if(d.last&&(d.last!==cur||curV))showPill(d.last,(priv?'바뀐 파일: ':'강사가 수정 중: ')+d.last+'  →');
   if(cur&&!curV&&ch.some(c=>c[0]===cur))return load(cur,{keep:true});
   renderNav();
 }
@@ -2087,8 +2156,23 @@ async function folderMenu(){
   });
 }
 $('collapse').onclick=collapseAll;
+// 자료 받기: 보고 있는 폴더에서 git pull. 바뀐 파일은 폴더 감시가 곧 화면에 반영한다
+$('gitpull').onclick=async()=>{
+  const b=$('gitpull');if(b.disabled)return;
+  if(popFor===b)return closePop();
+  b.disabled=true;b.textContent='받는 중…';
+  let r=null;
+  try{r=await (await fetch('/api/git/pull',{method:'POST',headers:{'X-Live-Code':'1','Content-Type':'application/json'},body:'{}'})).json()}catch(e){}
+  b.disabled=false;b.textContent='자료 받기';
+  if(!r)r={ok:false,msg:'받지 못했습니다. 내 자료 보기가 떠 있는지 확인하세요.'};
+  const files=(r.files||[]).map(f=>`<div class="mi" data-g="${esc(f)}" title="${esc(f)}"><span>${esc(f)}</span></div>`).join('');
+  pop(b,`<div class="ph" style="color:var(--${r.ok?'fg':'bad'});font-size:13px">${esc(r.msg)}</div>`+files+(r.more?`<div class="ph">그 밖에 ${r.more}개</div>`:'')+(r.detail?`<div class="gitout">${esc(r.detail)}</div>`:''),e=>{
+    const m=e.target.closest('[data-g]');if(!m)return;     // 받은 파일을 누르면 바로 연다
+    closePop();if(m.dataset.g in mt)load(m.dataset.g);
+  });
+};
 $('fold').onclick=()=>popFor===$('fold')?closePop():folderMenu();
-if(priv){setFollow(false);document.title=APP}
+if(priv){setFollow(false);document.title=APP;fetch('/api/git').then(r=>r.json()).then(g=>{document.body.classList.toggle('git',!!g.repo);if(g.branch)$('gitpull').title+=' ('+g.branch+')'}).catch(()=>{})}
 (async()=>{
   if(adm){try{isAdmin=!!(await (await fetch('/api/admin',{headers:ah()})).json()).ok}catch(e){}}
   document.body.classList.toggle('admin',isAdmin);

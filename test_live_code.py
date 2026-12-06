@@ -517,5 +517,91 @@ class PrivateTest(unittest.TestCase):
         self.assertEqual(self.proc.wait(10), 0)
 
 
+def git(cwd, *args):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                           *args], cwd=str(cwd), capture_output=True, check=True)
+
+
+@unittest.skipUnless(__import__("shutil").which("git"), "git이 없어 확인할 수 없습니다")
+class GitPullTest(unittest.TestCase):
+    """내 자료 보기의 "자료 받기". 보고 있는 폴더에서 git pull을 하고 화면에 반영한다."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        top = Path(cls.tmp.name).resolve()
+        cls.remote, cls.author, cls.root = top / "remote.git", top / "author", top / "notes"
+        git(top, "init", "-q", "--bare", "-b", "main", str(cls.remote))
+        git(top, "clone", "-q", str(cls.remote), str(cls.author))
+        (cls.author / "plan.md").write_text("# 1주차\n", encoding="utf-8")
+        cls.push("처음")
+        git(top, "clone", "-q", str(cls.remote), str(cls.root))
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.proc = subprocess.Popen(
+            [sys.executable, str(HERE / "live_code.py"), "--private", str(cls.root), "--port", str(cls.port),
+             "--data-dir", str(top / "data")], env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ServerTest.wait(lambda: cls.req("/api/status")[0] == 200, "서버가 뜨지 않았습니다")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc.poll() is None:
+            cls.proc.terminate()
+        cls.proc.wait(10)
+        cls.tmp.cleanup()
+
+    @classmethod
+    def push(cls, msg):
+        git(cls.author, "add", "-A")
+        git(cls.author, "commit", "-q", "-m", msg)
+        git(cls.author, "push", "-q", "origin", "HEAD:main")
+
+    req = classmethod(PrivateTest.req.__func__)
+
+    def pull(self):
+        code, raw = self.req("/api/git/pull", {"X-Live-Code": "1"}, b"{}")
+        self.assertEqual(code, 200)
+        return json.loads(raw)
+
+    def test_1_button_only_for_repos(self):
+        info = json.loads(self.req("/api/git")[1])
+        self.assertEqual((info["repo"], info["branch"]), (True, "main"))
+        self.assertEqual(self.req("/api/git/pull", data=b"{}")[0], 403)        # 머리말 없이는 받을 수 없다
+        self.assertEqual(self.pull(), {"ok": True, "msg": "이미 최신입니다.", "files": []})
+
+    def test_2_pull_brings_new_material(self):
+        (self.author / "plan.md").write_text("# 1주차\n\n새로 쓴 내용\n", encoding="utf-8")
+        (self.author / "2주차.md").write_text("# 2주차\n", encoding="utf-8")
+        self.push("2주차 추가")
+        r = self.pull()
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(sorted(r["files"]), ["2주차.md", "plan.md"])
+        ServerTest.wait(lambda: "새로 쓴 내용" in json.loads(self.req("/api/doc?path=plan.md")[1])["text"],
+                        "받은 내용이 화면에 반영되지 않았습니다")
+        ServerTest.wait(lambda: "2주차.md" in [f[0] for f in json.loads(self.req("/api/state")[1])["files"]],
+                        "새 파일이 목록에 나타나지 않았습니다")
+
+    def test_3_local_edits_are_not_overwritten(self):
+        (self.root / "plan.md").write_text("이 PC에서 고친 내용\n", encoding="utf-8")
+        (self.author / "plan.md").write_text("# 1주차\n\n저쪽에서 또 고침\n", encoding="utf-8")
+        self.push("또 고침")
+        r = self.pull()
+        self.assertFalse(r["ok"])
+        self.assertIn("겹칩니다", r["msg"])
+        self.assertEqual((self.root / "plan.md").read_text(encoding="utf-8"), "이 PC에서 고친 내용\n")
+
+
+class NoGitFolderTest(unittest.TestCase):
+    def test_plain_folder_is_not_a_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            old, lc.ROOT = getattr(lc, "ROOT", None), Path(d)
+            try:
+                self.assertFalse(lc.git_info()["repo"])
+                self.assertFalse(lc.git_pull()["ok"])
+            finally:
+                lc.ROOT = old
+
+
 if __name__ == "__main__":
     unittest.main()
