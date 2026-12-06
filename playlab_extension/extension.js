@@ -12,6 +12,7 @@ const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
+const updater = require("./update.js");
 
 const MAX = 20_000_000;      // 받는 응답 하나의 최대 크기
 const BACKUP = ".live_code_backup";
@@ -24,9 +25,9 @@ function activate(context) {
   const post = (m) => view && view.webview.postMessage(m);
   // 강사용 설치 파일에만 공유 켜고 끄기가 있다(package.json의 liveCode.instructor, 묶을 때 정한다)
   // 강사용과 학생용은 따로 설치하는 다른 확장이다. 같이 깔려도 부딪치지 않게 화면 이름과 다리 번호가 다르다
-  let instructor = false, viewId = "liveCode.view";
+  let instructor = false, viewId = "liveCode.view", pkg = {};
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(context.extensionPath, "package.json"), "utf8"));
+    pkg = JSON.parse(fs.readFileSync(path.join(context.extensionPath, "package.json"), "utf8"));
     instructor = !!(pkg.liveCode && pkg.liveCode.instructor);
     viewId = Object.values(pkg.contributes.views)[0][0].id;
   } catch (e) { /* 그대로 */ }
@@ -185,7 +186,7 @@ function activate(context) {
     if (n !== undefined) note = n;
     if (!view) return;
     post({ t: "state", instructor, folder: folderPath(), last: context.globalState.get("lastServer", ""), base, mine: isMine(),
-      host: base ? new URL(base).host : "", note });
+      host: base ? new URL(base).host : "", note, ver: pkg.version || "", upd: updText });
     note = null;
     await hostStatus();
   }
@@ -496,6 +497,7 @@ function activate(context) {
     if (was && base === was) { base = ""; await context.globalState.update("server", ""); }
     bump();
     await panel({ text: "공유를 멈췄습니다", kind: "ok" });
+    if (updWait) update().catch(() => {});                  // 공유 중이라 미뤄 둔 업데이트
   }
   // 내 공유를 강사 화면으로 본다
   async function hostOpen(tab = true) {
@@ -510,6 +512,7 @@ function activate(context) {
   async function onMessage(m) {
     try {
       if (m.t === "ready") { await panel();
+      } else if (m.t === "update") { await update(true);
       } else if (m.t === "connect") { if (instructor) throw new Error("강사용에서는 내 공유만 봅니다. 다른 공유는 학생용 확장으로 보세요"); await connect(m.url);
       } else if (m.t === "disconnect") { await disconnect();
       } else if (m.t === "openTab") { if (base) await openTab();
@@ -561,6 +564,47 @@ function activate(context) {
     await panel(null);
   }
 
+  // ── 스스로 업데이트 ──────────────────────────────────────────────────
+  // PlayLab에는 확장 업데이트가 없다. GitHub에 새 버전이 있으면 받아서 설치된 자리의 파일을 바꾸고(update.js),
+  // "workbench.action.reloadWindow"로 이 확장만 다시 띄운다(PlayLab은 이 명령을 "그 확장만 다시 시작"으로 처리한다).
+  // 강사용은 다시 뜨면 공유가 꺼지므로 공유 중에는 미뤄 두었다가 공유를 멈추면 한다.
+  let updText = "", updBusy = false, updWait = false, updTimer = null;
+  const updDev = fs.existsSync(path.join(context.extensionPath, "build_vsix.py"));   // 저장소에서 바로 돌리는 중이면 건드리지 않는다
+  async function update(asked = false) {
+    const tell = (text) => { updText = text; post({ t: "upd", text }); };
+    if (!updater.enabled() || updDev || !pkg.name) { if (asked) tell("이 실행에서는 업데이트를 확인하지 않습니다"); return "off"; }
+    if (updBusy) return "busy";
+    updBusy = true;
+    try {
+      if (asked) tell("확인하는 중…");
+      const r = await updater.look(pkg);
+      if (!r.newer) { updWait = false; if (asked) tell("최신 버전입니다"); else updText = ""; return "same"; }
+      if (host || starting) { updWait = true; tell(`새 버전 ${r.latest}이 있습니다. 공유를 멈추면 업데이트합니다`); return "wait"; }
+      tell(`새 버전 ${r.latest}을 받는 중…`);
+      await updater.install(context.extensionPath, pkg, r.latest);
+      updWait = false;
+      await context.globalState.update("updated", { from: pkg.version, to: r.latest });
+      tell(`${r.latest}로 바꿨습니다. 확장을 다시 띄웁니다…`);
+      try { await vscode.commands.executeCommand("workbench.action.reloadWindow"); }
+      catch (e) { tell(`${r.latest}로 바꿨습니다. 확장 탭의 "확장 다시 시작"을 누르면 적용됩니다`); }
+      return "updated";
+    } catch (e) {
+      tell(asked ? "업데이트하지 못했습니다: " + (e && e.message ? e.message : e) : "");   // 스스로 확인하다 안 된 것은 조용히 넘어간다
+      return "error";
+    } finally { updBusy = false; }
+  }
+  const updDone = context.globalState.get("updated", null);
+  if (updDone) {                                             // 방금 업데이트로 다시 뜬 것이면 한 번 알린다
+    context.globalState.update("updated", null);
+    if (updDone.to === pkg.version) note = { text: `Live Code를 ${updDone.to}로 업데이트했습니다`, kind: "ok" };
+  }
+  if (updater.enabled() && !updDev) {
+    const first = setTimeout(() => update().catch(() => {}), 4000);
+    updTimer = setInterval(() => update().catch(() => {}), 6 * 3600 * 1000);
+    first.unref(); updTimer.unref();
+    context.subscriptions.push({ dispose: () => { clearTimeout(first); clearInterval(updTimer); } });
+  }
+
   context.subscriptions.push(vscode.window.registerWebviewViewProvider(viewId, {
     resolveWebviewView(v) {
       view = v;
@@ -571,7 +615,7 @@ function activate(context) {
   }), { dispose: () => proxy.close() }, { dispose: () => quit() });
   writeTab().catch(() => {});                                // 다리 번호가 바뀌었으면 열려 있던 탭이 따라오게
   process.once("exit", () => quit());
-  return { ready: proxyUp, key: KEY, tabFile };              // 시험에서 쓴다
+  return { ready: proxyUp, key: KEY, tabFile, update };      // 시험에서 쓴다
 }
 
 module.exports = { activate, deactivate() { quit(); } };

@@ -7,6 +7,7 @@
 // 실제 PlayLab과 다른 점: 옆 막대에 색(테마 변수)이 없고, 편집기에 열기·클립보드·브라우저로 열기는 콘솔에 찍기만 한다.
 // 다리는 실제 PlayLab과 겹치지 않게 8781번부터 연다(LIVE_CODE_EXT_PORT로 바꿀 수 있다).
 const Module = require("node:module"), path = require("node:path"), fs = require("node:fs"), http = require("node:http");
+process.env.LIVE_CODE_EXT_UPDATE = process.env.LIVE_CODE_EXT_UPDATE || "0";   // 미리보기는 저장소의 파일로 돈다. 스스로 업데이트하지 않는다
 const ws = path.resolve(process.argv[2] || "."), port = +process.argv[3] || 8151, here = __dirname;
 // 편집기 흉내: /dev?active=<작업 폴더 안 경로>&clip=<복사한 글> 로 "열린 파일"과 "클립보드"를 정한다
 const dev = { active: "", clip: "", onActive: () => {} };

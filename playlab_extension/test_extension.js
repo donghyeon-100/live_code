@@ -5,6 +5,7 @@ const Module = require("node:module"), path = require("node:path"), fs = require
 const { spawn } = require("node:child_process"), http = require("node:http"), net = require("node:net");
 
 const here = __dirname, tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-ext-"));
+process.env.LIVE_CODE_EXT_UPDATE = "0";   // 스스로 업데이트는 맨 끝에서 따로 본다(가짜 받는 곳으로)
 process.env.LIVE_CODE_EXT_BAR = "0";   // 시험 중에는 막대 창을 띄우지 않는다. 막대가 쓰는 주소만 본다
 const share = path.join(tmp, "share"), ws = path.join(tmp, "student"), data = path.join(tmp, "data");
 fs.mkdirSync(path.join(share, "src"), { recursive: true }); fs.mkdirSync(ws); fs.mkdirSync(data);
@@ -20,7 +21,8 @@ if (fs.existsSync(libs)) fs.cpSync(libs, path.join(data, "lib"), { recursive: tr
 
 const sent = [], state = {}, shown = [], clip = [], opened = []; let handler, html = "", active = "", onActive = () => {};
 const view = { webview: { options: {}, onDidReceiveMessage: (f) => (handler = f), postMessage: (m) => sent.push(m), set html(v) { html = v; }, get html() { return html; } } };
-const vscode = { Uri: { file: (p) => ({ fsPath: p }), parse: (u) => u }, workspace: { workspaceFolders: [{ uri: { fsPath: ws } }] },
+const ran = [];
+const vscode = { commands: { executeCommand: async (id) => { ran.push(id); } }, Uri: { file: (p) => ({ fsPath: p }), parse: (u) => u }, workspace: { workspaceFolders: [{ uri: { fsPath: ws } }] },
   env: { clipboard: { writeText: async (t) => clip.push(t), readText: async () => clip[clip.length - 1] || "" }, openExternal: async (u) => opened.push(String(u)) },
   window: { registerWebviewViewProvider: (id, p) => (p.resolveWebviewView(view), { dispose() {} }), showTextDocument: async (u) => shown.push(u.fsPath),
     get activeTextEditor() { return active ? { document: { fileName: active } } : undefined; }, onDidChangeActiveTextEditor: (f) => ((onActive = f), { dispose() {} }) } };
@@ -230,6 +232,70 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     const nd = count("done"); await handler({ t: "hostPoint", n: 1 }); await handler({ t: "hostMsg", kind: "text", text: "x" }); await sleep(300);
     ok(count("done") === nd && state.server === "", "강사: 공유가 꺼져 있으면 강사 기능을 보내지 않음");
     ok((await lc("host/state")).j.on === false && (await lc("host/point", { n: 1 })).status === 400, "막대: 공유가 꺼져 있으면 꺼졌다고 알리고 보내지 않음");
+
+    // ── 스스로 업데이트 ──
+    // 확장을 임시 폴더에 복사해 거기서 돌리고, 가짜 받는 곳(이 PC의 주소)에서 새 버전을 받게 한다
+    for (const x of ctx.subscriptions) x.dispose(); ext.deactivate(); await sleep(200);
+    const U = require(path.join(here, "update.js")), zlib = require("node:zlib");
+    const zip = (files) => {                                 // 시험용 zip 만들기
+      const parts = [], cd = []; let off = 0;
+      for (const [name, text, badCrc] of files) {
+        const raw = Buffer.from(text), def = zlib.deflateRawSync(raw), nm = Buffer.from(name), crc = (U.crc32(raw) ^ (badCrc ? 1 : 0)) >>> 0;
+        const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(8, 8); lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(def.length, 18); lh.writeUInt32LE(raw.length, 22); lh.writeUInt16LE(nm.length, 26);
+        const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(8, 10); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(def.length, 20); ch.writeUInt32LE(raw.length, 24); ch.writeUInt16LE(nm.length, 28); ch.writeUInt32LE(off, 42);
+        parts.push(lh, nm, def); cd.push(ch, nm); off += 30 + nm.length + def.length;
+      }
+      const c = Buffer.concat(cd), end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10); end.writeUInt32LE(c.length, 12); end.writeUInt32LE(off, 16);
+      return Buffer.concat([...parts, c, end]);
+    };
+    const extDir = path.join(tmp, "installed"); fs.mkdirSync(extDir);
+    for (const f of ["extension.js", "update.js", "package.json", "media"]) fs.cpSync(path.join(here, f), path.join(extDir, f), { recursive: true });
+    const cur = JSON.parse(fs.readFileSync(path.join(extDir, "package.json"), "utf8")), nextVer = "99.0.0";
+    const pj = (o) => JSON.stringify({ ...cur, version: nextVer, ...o });
+    const good = () => zip([["extension/package.json", pj({})], ["extension/extension.js", fs.readFileSync(path.join(here, "extension.js"), "utf8") + "\n// 새 버전\n"], ["extension/update.js", fs.readFileSync(path.join(here, "update.js"), "utf8")], ["extension/media/new.txt", "새 파일"], ["[Content_Types].xml", "<x/>"]]);
+    const feed = { ver: nextVer, vsix: good(), hits: 0 };
+    const up = http.createServer((q, r) => { feed.hits++; if (q.url === "/package.json") return r.end(JSON.stringify({ version: feed.ver })); if (q.url === `/live-code-viewer-${feed.ver}.vsix` && feed.vsix) return r.end(feed.vsix); r.statusCode = 404; r.end(); });
+    await new Promise((res) => up.listen(0, "127.0.0.1", res));
+    process.env.LIVE_CODE_EXT_UPDATE = "1"; process.env.LIVE_CODE_EXT_UPDATE_URL = `http://127.0.0.1:${up.address().port}`; delete process.env.LIVE_CODE_EXT_ROLE;
+    const ctxAt = () => ({ ...newCtx(), extensionPath: extDir });
+    const verNow = () => JSON.parse(fs.readFileSync(path.join(extDir, "package.json"), "utf8")).version;
+    const fresh = async () => { for (const k of Object.keys(require.cache)) if (k.startsWith(extDir)) delete require.cache[k]; ctx = ctxAt(); ext = require(path.join(extDir, "extension.js")); return start(ctx, ext); };
+    const stopExt = async () => { for (const x of ctx.subscriptions) x.dispose(); ext.deactivate(); await sleep(150); };
+    try {
+      ok(U.newer("0.8.0", "0.7.9") && U.newer("0.10.0", "0.9.9") && U.newer("1.0.0", "0.99.99") && !U.newer("0.7.3", "0.7.3") && !U.newer("0.7.2", "0.7.3"), "업데이트: 버전 비교");
+      api = await fresh();
+      feed.vsix = zip([["extension/package.json", pj({ name: "live-code-instructor" })], ["extension/extension.js", "x"]]);
+      ok((await api.update(true)) === "error" && verNow() === cur.version && /다른 확장/.test(last("upd").text), "업데이트: 다른 확장의 설치 파일은 쓰지 않음");
+      feed.vsix = zip([["extension/package.json", pj({})], ["extension/extension.js", "x"], ["extension/../../evil.txt", "x"]]);
+      ok((await api.update(true)) === "error" && verNow() === cur.version && !fs.existsSync(path.join(tmp, "evil.txt")) && fs.readFileSync(path.join(extDir, "extension.js"), "utf8").length > 100, "업데이트: 폴더 밖으로 나가는 경로가 있으면 아무것도 쓰지 않음");
+      feed.vsix = zip([["extension/package.json", pj({})], ["extension/extension.js", "x", true]]);
+      ok((await api.update(true)) === "error" && verNow() === cur.version && /깨졌/.test(last("upd").text), "업데이트: 깨진 설치 파일은 쓰지 않음");
+      feed.vsix = zip([["extension/package.json", pj({ version: "98.0.0" })], ["extension/extension.js", "x"]]);
+      ok((await api.update(true)) === "error" && verNow() === cur.version, "업데이트: 안의 버전이 알린 버전과 다르면 쓰지 않음");
+      feed.vsix = null;
+      ok((await api.update(true)) === "error" && /아직 올라오지/.test(last("upd").text), "업데이트: 설치 파일이 아직 없으면 그렇다고 알림");
+      feed.ver = cur.version;
+      ok((await api.update(true)) === "same" && last("upd").text === "최신 버전입니다" && ran.length === 0, "업데이트: 같은 버전이면 그대로");
+      await stopExt();
+      // 강사용: 공유 중에는 미룬다
+      process.env.LIVE_CODE_EXT_ROLE = "instructor"; state.host = { pid: 1, port: 1, token: "t", root: share }; feed.ver = nextVer; feed.vsix = good();
+      api = await fresh();
+      ok((await api.update()) === "wait" && verNow() === cur.version && /공유를 멈추면/.test(last("upd").text) && ran.length === 0, "업데이트: 강사용은 공유 중이면 미룸");
+      await stopExt(); delete process.env.LIVE_CODE_EXT_ROLE; state.host = null;
+      // 학생용: 받아서 바꾸고 확장만 다시 띄운다
+      api = await fresh();
+      ok((await api.update()) === "updated" && verNow() === nextVer && fs.readFileSync(path.join(extDir, "extension.js"), "utf8").endsWith("// 새 버전\n") && fs.readFileSync(path.join(extDir, "media", "new.txt"), "utf8") === "새 파일"
+        && !fs.existsSync(path.join(extDir, "[Content_Types].xml")) && fs.existsSync(path.join(extDir, "media", "panel.html")), "업데이트: 새 버전을 받아 설치된 자리의 파일을 바꿈");
+      ok(ran.join() === "workbench.action.reloadWindow" && state.updated && state.updated.to === nextVer && state.updated.from === cur.version, "업데이트: 바꾼 뒤 이 확장만 다시 띄움");
+      ok(!fs.readdirSync(extDir).some((f) => f.endsWith(".new")), "업데이트: 쓰다 만 파일을 남기지 않음");
+      await stopExt();
+      api = await fresh();                                   // 다시 뜬 뒤
+      const st9 = await next("state", () => handler({ t: "ready" }));
+      ok(st9.ver === nextVer && st9.note && /업데이트했습니다/.test(st9.note.text) && !state.updated, "업데이트: 다시 뜨면 한 번 알리고 새 버전을 보여 줌");
+      ok((await api.update()) === "same", "업데이트: 다시 받지 않음");
+      process.env.LIVE_CODE_EXT_UPDATE = "0"; const h0 = feed.hits;
+      ok((await api.update(true)) === "off" && feed.hits === h0, "업데이트: 꺼 두면 묻지 않음");
+    } finally { up.close(); delete process.env.LIVE_CODE_EXT_UPDATE_URL; process.env.LIVE_CODE_EXT_UPDATE = "0"; }
   } catch (e) { console.log("ERROR " + (e.stack || e.message) + "\n마지막 오류: " + JSON.stringify(last("error") || null)); failed++; }
   finally { for (const x of ctx.subscriptions) x.dispose(); if (ext) ext.deactivate(); srv.kill(); await sleep(300); fs.rmSync(tmp, { recursive: true, force: true }); }
   console.log(failed ? `실패 ${failed}개 (통과 ${passed}개)` : `모두 통과 (${passed}개)`); process.exit(failed ? 1 : 0);
