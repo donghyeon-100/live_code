@@ -365,6 +365,35 @@ class ServerTest(unittest.TestCase):
             self.assertNotIn("names", self.get("/api/status")[1])
         self.wait(lambda: self.get("/api/status")[1]["viewers"] == 0, "접속자 수가 줄지 않았습니다", 20)
 
+    def test_55_popup_messages(self):
+        send = lambda body, admin=True: self.get("/api/msg", admin=admin, body=body)
+        self.assertEqual(send({"kind": "code", "text": "print(1)"}, admin=False)[0], 403)
+        before = self.get("/api/state")[1]["mseq"]
+        # 링크는 http(s) 주소 하나만, 너무 긴 것과 빈 것은 받지 않는다
+        for bad in ({"kind": "link", "text": "javascript:alert(1)"}, {"kind": "link", "text": "https://a.b c"},
+                    {"kind": "code", "text": " \n "}, {"kind": "nope", "text": "x"},
+                    {"kind": "text", "text": "a" * 100_001}):
+            r = send(bad)
+            self.assertEqual(r[0], 200)
+            self.assertFalse(r[1]["ok"], bad["text"][:30])
+        self.assertEqual(self.get("/api/state")[1]["mseq"], before)
+        url = self.base + "/events?c=student2&n=x"
+        with urllib.request.urlopen(url, timeout=5) as stream:
+            self.assertEqual(json.loads(stream.readline().decode()[6:])["mseq"], before)
+            stream.readline()
+            self.assertTrue(send({"kind": "code", "text": "\n    x = 1\n", "lang": "Python"})[1]["ok"])
+            while True:                                      # 접속자 수 알림이 먼저 올 수 있다
+                line = stream.readline().decode()
+                if line.startswith("data: ") and json.loads(line[6:]).get("mseq") == before + 1:
+                    break
+        self.assertTrue(send({"kind": "link", "text": "https://example.com/a?b=1&c=2"})[1]["ok"])
+        ms = self.get("/api/msgs")[1]["msgs"]               # 학생도 읽을 수 있다
+        self.assertEqual([(m["kind"], m["text"], m["lang"]) for m in ms[-2:]],
+                         [("code", "    x = 1", "python"), ("link", "https://example.com/a?b=1&c=2", "")])
+        self.assertLess(ms[-2]["id"], ms[-1]["id"])
+        send({"del": ms[-1]["id"]})
+        self.assertEqual([m["id"] for m in self.get("/api/msgs")[1]["msgs"]], [m["id"] for m in ms[:-1]])
+
     def test_6_notebook_cell_lines(self):
         self.wait(lambda: self.doc("nb.ipynb")["cells"], "노트북을 읽지 못했습니다")
         self.write(notebook([("markdown", "# 제목"), ("code", "x = 1\ny = 2")]), "nb.ipynb")
@@ -426,6 +455,7 @@ class PrivateTest(unittest.TestCase):
         self.assertTrue(st["private"])
         self.assertEqual(st["join"], "")                    # 학생에게 알려 줄 주소가 없다
         self.assertIn(b'<body class="private">', self.req("/")[1])
+        self.assertEqual(self.req("/api/msgs")[0], 404)       # 팝업 메시지는 학생 공유에서만 쓴다
         # 터널이나 다른 이름으로 들어온 요청은 받지 않는다
         self.assertEqual(self.req("/api/state", {"Host": f"example.com:{self.port}"})[0], 403)
         self.assertEqual(self.req("/api/state", {"Cf-Connecting-Ip": "1.2.3.4"})[0], 403)

@@ -16,7 +16,7 @@
 - 저장할 때마다 바뀐 줄을 표시하고, 파일별 저장 이력을 디스크에 보관한다(30일).
 - 노트북의 출력 이미지는 따로 떼어 보내므로 학생 브라우저는 한 번만 내려받는다.
 - 화면에 쓰는 라이브러리는 강사 PC가 한 번 받아 두고 직접 나눠 준다. 학생 쪽은 인터넷이 없어도 된다.
-- 시작할 때 출력되는 강사용 주소로 열면 일시정지와 "여기 보세요"를 쓸 수 있다.
+- 시작할 때 출력되는 강사용 주소로 열면 일시정지, "여기 보세요", 팝업 메시지를 쓸 수 있다.
 """
 import argparse
 import atexit
@@ -78,16 +78,19 @@ LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; 
 
 ROOT: Path
 JOIN_URL = ""
-ADMIN = ""                       # 강사만 아는 값. 일시정지와 "여기 보세요"에 필요하다
+ADMIN = ""                       # 강사만 아는 값. 일시정지, "여기 보세요", 팝업 메시지에 필요하다
 PRIVATE = False                  # 내 자료 보기: 이 PC의 브라우저에서만 열린다. 학생에게는 닿지 않는다
 PRIV_PORT = 8790                 # 내 자료 보기의 기본 포트. 학생 공유(8000)와 겹치지 않게 멀리 둔다
 DATA_DIR = None                  # 라이브러리와 저장 이력을 두는 곳
 HIST_DIR = None                  # 이 공유 폴더의 저장 이력. None이면 디스크에 남기지 않는다
 state = {"version": 0, "files": {}, "dirs": [], "last": None, "vseq": 0,
-         "paused": False, "point": None, "offline": False}
+         "paused": False, "point": None, "offline": False, "mseq": 0}
 log = deque(maxlen=100)          # (version, [(바뀐 파일, mtime ms)], 구조가 바뀌었는지)
 cond = threading.Condition()
 viewers = {}                     # 브라우저 id -> {"n": 열린 연결 수, "name", "ip", "since"}
+msgs = deque(maxlen=20)          # 강사가 보낸 팝업 메시지. 메모리에만 두고 디스크에 남기지 않는다
+MSG_KINDS = ("link", "code", "md", "text")
+MSG_MAX = 100_000                # 팝업 메시지 한 개의 최대 글자 수
 
 hist = {}                        # 경로 -> [Version, ...] 오래된 것부터
 hist_bytes = 0
@@ -944,6 +947,35 @@ def git_pull():
         git_lock.release()
 
 
+def add_msg(body):
+    """팝업 메시지를 하나 더하거나({"kind", "text", "lang"}) 지운다({"del": id}). 잘못된 값이면 오류 문구를 돌려준다."""
+    with cond:
+        if "del" in body:
+            for m in list(msgs):
+                if m["id"] == body["del"]:
+                    msgs.remove(m)
+            state["mseq"] += 1
+            bump()
+            return None
+        kind, text, lang = body.get("kind"), body.get("text"), body.get("lang") or ""
+        if kind not in MSG_KINDS or not isinstance(text, str) or not isinstance(lang, str):
+            return "잘못된 요청입니다."
+        text = text.strip("\r\n") if kind in ("code", "md") else text.strip()   # 코드는 첫 줄 들여쓰기를 살린다
+        if not text.strip():
+            return "보낼 내용이 없습니다."
+        if len(text) > MSG_MAX:
+            return f"너무 깁니다. {MSG_MAX:,}자까지 보낼 수 있습니다."
+        if kind == "link" and not re.fullmatch(r"https?://[^\s<>\"]{1,2000}", text):
+            return "링크는 http:// 나 https:// 로 시작하는 주소 하나만 보낼 수 있습니다."
+        lang = lang.strip().lower() if re.fullmatch(r"\s*[\w+#.-]{0,20}\s*", lang) else ""
+        # id는 밀리초 시각. 서버를 다시 띄워도 학생 브라우저가 기억한 "읽은 메시지"와 겹치지 않는다
+        mid = max(int(time.time() * 1000), msgs[-1]["id"] + 1 if msgs else 0)
+        msgs.append({"id": mid, "kind": kind, "text": text, "lang": lang if kind == "code" else ""})
+        state["mseq"] += 1
+        bump()
+    return None
+
+
 def viewer_list():
     with cond:
         return sorted(({"name": v["name"], "ip": v["ip"], "since": int(v["since"] * 1000)} for v in viewers.values()),
@@ -1034,7 +1066,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = {"version": state["version"], "root": ROOT.name, "join": JOIN_URL,
                         "files": [[k, v[0] // 1_000_000] for k, v in sorted(state["files"].items())],
                         "dirs": state["dirs"], "last": state["last"], "viewers": len(viewers),
-                        "paused": state["paused"], "point": state["point"], "private": PRIVATE}
+                        "paused": state["paused"], "point": state["point"], "private": PRIVATE,
+                        "mseq": state["mseq"]}
             return self.send_json(body)
         if route == "/api/status":   # 실행 창(live_code_app.pyw)이 1초마다 묻는다
             with cond:
@@ -1055,6 +1088,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(self.folders())
         if route == "/api/git" and PRIVATE:
             return self.send_json(git_info())
+        if route == "/api/msgs" and not PRIVATE:
+            with cond:
+                return self.send_json({"msgs": list(msgs), "mseq": state["mseq"]})
         if route == "/api/viewers":
             if not self.is_admin():
                 return self.send(403, "forbidden")
@@ -1097,14 +1133,14 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = 0
-        if not 0 <= n <= 10_000:
+        route = urlparse(self.path).path
+        if not 0 <= n <= (MSG_MAX * 4 if route == "/api/msg" else 10_000):   # 팝업 메시지는 길 수 있다
             self.close_connection = True
             return self.send(413, "too large")
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except ValueError:
             body = {}
-        route = urlparse(self.path).path
         if PRIVATE and route == "/api/folder" and self.headers.get("X-Live-Code") == "1" and isinstance(body, dict):
             return self.folder(body)
         if PRIVATE and route == "/api/git/pull" and self.headers.get("X-Live-Code") == "1":
@@ -1125,6 +1161,9 @@ class Handler(BaseHTTPRequestHandler):
                     state["point"] = None
                 bump()
             return self.send_json({"point": state["point"]})
+        if route == "/api/msg" and not PRIVATE:
+            err = add_msg(body)
+            return self.send_json({"ok": not err, "msg": err or ""})
         self.not_found()
 
     def folders(self, msg=""):
@@ -1287,7 +1326,7 @@ class Handler(BaseHTTPRequestHandler):
                         seen = v
                     if state["vseq"] != vseen:
                         vseen = state["vseq"]
-                        msg.update(viewers=len(viewers), paused=state["paused"], point=state["point"])
+                        msg.update(viewers=len(viewers), paused=state["paused"], point=state["point"], mseq=state["mseq"])
                 # 학생이 탭을 닫았는지 본다. 읽을 것이 있는데 비어 있으면 끊긴 연결이다
                 if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1024):
                     return
@@ -1343,7 +1382,11 @@ body.paused .dot:not(.off){background:var(--warn)}
 .search{padding:0 12px 10px;position:relative}
 .search input,.card input{width:100%;height:30px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:0 26px 0 10px;font:inherit;outline:none}
 .search input:focus,.card input:focus{border-color:var(--acc)}
-.search b{position:absolute;right:20px;top:5px;color:var(--mut);cursor:pointer;display:none;font-weight:400}
+.search b{position:absolute;right:56px;top:5px;color:var(--mut);cursor:pointer;display:none;font-weight:400}
+.search{display:flex;gap:6px}
+.search input{flex:1;min-width:0}
+#collapse{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;color:var(--mut)}
+#collapse:hover{color:var(--fg)}
 #nav{flex:1;overflow:auto;padding-bottom:12px;font-size:13px}
 .foot{display:flex;align-items:center;gap:6px;padding:8px 12px;border-top:1px solid var(--line);color:var(--mut);font-size:12px}
 .foot #viewers{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1365,21 +1408,30 @@ body.admin #viewers{cursor:pointer;text-decoration:underline dotted}
 mark{background:var(--hit);color:inherit;border-radius:2px}
 .empty{padding:16px 12px;color:var(--mut)}
 main{flex:1;min-width:0;display:flex;flex-direction:column}
-header{display:flex;align-items:center;gap:6px;height:44px;padding:0 10px;border-bottom:1px solid var(--line);flex-shrink:0}
+header{display:flex;align-items:center;gap:6px;height:44px;padding:0 10px;border-bottom:1px solid var(--line);flex-shrink:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+header::-webkit-scrollbar{display:none}
+#pin{display:flex;align-items:center;gap:6px;flex-shrink:0;position:sticky;right:-10px;margin-right:-10px;padding:0 10px 0 6px;height:100%;background:var(--bg);box-shadow:-10px 0 10px -6px var(--bg)}
+.fsg{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:6px;height:28px;flex-shrink:0}
+.fsg button{border:0;height:26px;width:30px;padding:0;font-size:12px;border-radius:5px}
+.fsg b{min-width:22px;text-align:center;font-weight:400;color:var(--mut);font-size:12px}
+#mbox{position:relative;width:32px;padding:0;display:inline-flex;align-items:center;justify-content:center}
+#mcount{position:absolute;top:-1px;right:-4px;min-width:15px;height:15px;border-radius:8px;background:var(--bad);color:#fff;font-size:10px;line-height:15px;padding:0 3px;display:none;font-weight:700}
+#mbox.ring{animation:ring .5s 4}
+@keyframes ring{0%,100%{transform:rotate(0)}25%{transform:rotate(-14deg)}75%{transform:rotate(14deg)}}
+#mtog:not(.on){color:var(--mut)}
+#msend{display:none}
+body.admin #msend{display:inline-block}
+body.admin #mtog{display:none}
+body.private #mtog,body.private #mbox,body.private #msend{display:none!important}
 #crumb{flex:1;min-width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono);color:var(--mut)}
 #crumb b{color:var(--fg)}
 #when{color:var(--mut);font-size:12px;border-color:transparent;padding:0 6px;display:none}
 #when:hover{border-color:var(--line)}
-#priv,#quit,#privnote,#fold,#collapse,#gitpull{display:none}
+#priv,#quit,#privnote,#fold,#gitpull{display:none}
 body.private .foot{flex-wrap:wrap}
 body.private.git #privnote{flex-basis:100%}
 body.private.git #gitpull{display:inline-block}
 .gitout{max-width:300px;white-space:pre-wrap;word-break:break-all;font-family:var(--mono);font-size:11px;color:var(--mut);padding:4px 10px 6px}
-body.private .search{display:flex;gap:6px}
-body.private .search input{flex:1;min-width:0}
-body.private .search b{right:56px}
-body.private #collapse{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;color:var(--mut)}
-body.private #collapse:hover{color:var(--fg)}
 body.private{--acc:#e8a13a;--accbg:#e8a13a22;border-top:4px solid var(--acc)}
 :root[data-theme=light] body.private{--acc:#b45309;--accbg:#b453091a}
 body.private #viewers,body.private #me,body.private #join,body.private #follow,body.private #pause{display:none!important}
@@ -1483,9 +1535,6 @@ summary.co-t{cursor:pointer}
 .mi i{font-style:normal;color:var(--mut);font-size:11px}
 .mi .ck{width:14px;color:var(--acc)}
 .mi button{height:22px;padding:0 8px;font-size:11px}
-.fsrow{display:flex;align-items:center;gap:6px;padding:4px 10px 8px}
-.fsrow span{flex:1}
-.fsrow b{min-width:26px;text-align:center;font-weight:400;color:var(--mut)}
 .modal{position:fixed;inset:0;z-index:40;display:none;align-items:center;justify-content:center;background:#000a;padding:16px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px;max-width:min(92vw,460px);width:100%;text-align:center}
 .card h2{margin:0 0 4px;font-size:16px}
@@ -1496,11 +1545,48 @@ summary.co-t{cursor:pointer}
 #qr{margin:0 auto 16px;width:min(70vw,300px)}
 #qr svg{display:block;width:100%;height:auto;border-radius:8px}
 #shade{display:none}
+/* 선택 중이라 미뤄 둔 새 저장 내용 */
+#defer{display:none;align-items:center;gap:10px;padding:6px 12px;background:color-mix(in srgb,var(--warn) 16%,var(--bg));border-bottom:1px solid var(--warn);font-size:13px}
+#defer span{flex:1;min-width:0}
+#defer button{height:26px;border-color:var(--warn);color:var(--warn);font-weight:600}
+/* "여기 보세요" 알림 */
+#ptoast{position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:6;display:none;align-items:center;gap:10px;max-width:calc(100% - 24px);background:var(--acc);color:#fff;border-radius:12px;padding:8px 8px 8px 16px;box-shadow:0 6px 24px #0009;font-size:15px;font-weight:600;cursor:pointer;animation:ptin .25s ease-out,ptpulse 1.1s .25s 3}
+#pttext{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#ptoast button{border:0;flex-shrink:0}
+#ptgo{background:#fff;color:#1f2937;height:34px;padding:0 16px;font-weight:700;border-radius:8px}
+#ptgo:hover{background:#fff;filter:brightness(.94)}
+#ptx{color:#fff;width:30px;height:30px;padding:0;font-size:15px}
+#ptx:hover{background:#fff3}
+@keyframes ptin{from{opacity:0;transform:translate(-50%,-12px)}to{opacity:1;transform:translate(-50%,0)}}
+@keyframes ptpulse{0%,100%{box-shadow:0 6px 24px #0009,0 0 0 0 transparent}50%{box-shadow:0 6px 24px #0009,0 0 0 8px var(--accbg)}}
+/* 팝업 메시지 */
+.card.wide{max-width:min(94vw,860px);text-align:left;display:flex;flex-direction:column;gap:12px;max-height:88vh}
+.mhead{display:flex;align-items:center;gap:10px}
+.mhead h2{margin:0}
+.mhead span{color:var(--mut);font-size:12px;flex:1}
+#mbody{overflow:auto;min-height:0;flex:1 1 auto}
+.mlink{display:block;font-size:clamp(16px,3vw,20px);font-weight:600;color:var(--acc);word-break:break-all;padding:18px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+pre.mcode{margin:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px 14px;font-family:var(--mono);font-size:var(--fs);line-height:var(--lh);tab-size:4;overflow:auto;white-space:pre}
+pre.mtext{margin:0;white-space:pre-wrap;word-break:break-word;font:inherit;font-size:15px;line-height:1.6}
+pre.mtext a{color:var(--acc)}
+#mbody .cell.md{margin:0;padding-left:0}
+.mbtns{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+.mbtns .big{height:40px;padding:0 22px;font-size:15px;font-weight:700}
+a.big{display:inline-flex;align-items:center;border-radius:6px;text-decoration:none;background:var(--acc);color:#fff;border:1px solid var(--acc)}
+a.big:hover{filter:brightness(1.1)}
+button.big.on{background:var(--acc);color:#fff}
+.seg{display:flex;gap:6px;flex-wrap:wrap}
+#ctext{width:100%;min-height:240px;resize:vertical;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--mono);font-size:13px;line-height:1.5;tab-size:4;outline:none}
+#ctext:focus{border-color:var(--acc)}
+.crow{display:flex;gap:10px;align-items:center;min-height:30px}
+.card #clang{width:260px;height:30px;margin:0;text-align:left;font-size:13px;padding:0 10px}
+#cerr{color:var(--bad);font-size:13px;flex:1}
+.mi .mprev{max-width:340px;overflow:hidden;text-overflow:ellipsis}
+.mi b.new{color:var(--bad);font-size:10px}
 @media (max-width:760px){
   aside{position:absolute;z-index:10;top:0;bottom:0;left:0;width:86%;box-shadow:0 0 40px #000a}
   #grip{display:none}
   body:not(.noside) #shade{display:block;position:fixed;inset:0;z-index:9;background:#0008}
-  header{overflow-x:auto;scrollbar-width:none}
   .hidesm,.dirp{display:none}
   #nb{padding:12px 10px 80px}.cnt{display:none}.cell.md{padding-left:8px}
 }
@@ -1522,19 +1608,33 @@ summary.co-t{cursor:pointer}
     <button id="when" title="저장 이력 보기"></button>
     <button id="mdp" style="display:none" title="마크다운을 문서처럼 보기">미리보기</button>
     <button id="pause" title="학생 화면을 지금 상태로 멈춰 둡니다">일시정지</button>
+    <button id="msend" title="접속한 학생 모두에게 링크, 코드, 마크다운을 팝업으로 보냅니다">팝업 메시지</button>
     <button id="follow" class="on" title="강사가 저장한 파일과 바뀐 자리로 자동 이동">강사 따라가기</button>
-    <button id="view" title="글자 크기, 줄바꿈, 화면 밝기">보기</button>
+    <button id="view" title="줄바꿈, 바뀐 곳 표시, 화면 밝기">보기</button>
     <button id="copy">복사</button>
     <button id="dl" class="hidesm" title="파일이나 폴더 전체를 내려받기">내려받기</button>
+    <div id="pin">
+      <button id="mtog" class="on">팝업 켬</button>
+      <button id="mbox" title="받은 팝업 메시지" aria-label="받은 팝업 메시지"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11V7a4 4 0 0 1 8 0v4l1.2 1.5H2.8L4 11zM6.5 14a1.6 1.6 0 0 0 3 0"/></svg><b id="mcount"></b></button>
+      <span class="fsg"><button id="fsm" title="글자 작게" aria-label="글자 작게">A-</button><b id="fsv"></b><button id="fsp" title="글자 크게" aria-label="글자 크게">A+</button></span>
+    </div>
   </header>
   <div id="banner"><span id="bantext"></span><button id="latest">최신 보기</button></div>
+  <div id="defer"><span>새로 저장된 내용이 있습니다. 선택을 풀거나 복사하면 반영됩니다.</span><button id="defergo">지금 반영</button></div>
   <div class="codebox">
     <div id="scroll"><div id="code"></div><div id="nb"></div></div>
     <button id="pill"></button>
+    <div id="ptoast" role="status" title="눌러서 강사가 가리키는 곳으로 이동"><span aria-hidden="true">👉</span><span id="pttext"></span><button id="ptgo">보러 가기</button><button id="ptx" title="알림 닫기" aria-label="알림 닫기">✕</button></div>
   </div>
 </main>
 <div id="pop"></div>
 <div class="modal" id="modal"><div class="card"><h2>이 주소로 접속하세요</h2><p id="jsub"></p><div id="qr"></div><div id="jurl"></div><button id="jclose">닫기</button></div></div>
+<div class="modal" id="mmodal"><div class="card wide" role="dialog" aria-label="팝업 메시지"><div class="mhead"><h2>팝업 메시지</h2><span id="mtime"></span><button class="icon" id="mx" title="닫기" aria-label="닫기">✕</button></div><div id="mbody"></div><div class="mbtns" id="mbtns"></div></div></div>
+<div class="modal" id="cmodal"><div class="card wide" role="dialog" aria-label="팝업 메시지 보내기"><div class="mhead"><h2>팝업 메시지 보내기</h2><span>접속한 학생 모두에게 바로 뜹니다</span></div>
+<div class="seg" id="ckind"><button data-k="link">링크</button><button data-k="code">코드</button><button data-k="md">마크다운</button><button data-k="text">글</button></div>
+<textarea id="ctext" spellcheck="false" placeholder="링크, 코드, 마크다운을 붙여 넣으세요. 종류는 내용을 보고 고르고, 위에서 바꿀 수 있습니다." aria-label="보낼 내용"></textarea>
+<div class="crow"><input id="clang" placeholder="코드 언어 (예: python) · 비우면 자동" autocomplete="off" spellcheck="false" aria-label="코드 언어"><span id="cerr"></span></div>
+<div class="mbtns"><button id="ccancel">취소</button><button id="csend" class="big on">보내기 (Ctrl+Enter)</button></div></div></div>
 <div class="modal" id="nmodal"><div class="card"><h2>이름을 알려 주세요</h2><p>강사 화면의 접속 목록에 표시됩니다</p><input id="nin" maxlength="30" autocomplete="name" aria-label="이름"><div class="btns"><button id="nok" class="on">확인</button><button id="nskip">건너뛰기</button></div></div></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -1546,8 +1646,8 @@ const LANG={yml:'yaml',htm:'html',txt:null,log:null,csv:null,env:null};
 const priv=document.body.classList.contains('private'),APP=priv?'내 자료':'Live Code';   // 내 자료 보기: 이 PC에서만 열리는 화면
 let S={files:[],dirs:[],last:null,viewers:0,join:'',paused:false,point:null},mt={},cur=null,curV=null,doc=null,mode='text',recent={},follow=true,
     fs=+store.get('fs',14)||14,sw=+store.get('sw',280)||280,wrap=flag('wrap',0),showChg=flag('chg',1),mdPrev=flag('mdp',priv),
-    q='',hits=null,qTimer=0,qSeq=0,pillPath=null,pillPoint=false,started=false,copySrc='',loadSeq=0,srcOnce=false,popFor=null,closed,
-    isAdmin=false,myName=store.get('name',null),es=null;
+    q='',hits=null,qTimer=0,qSeq=0,pillPath=null,started=false,copySrc='',loadSeq=0,srcOnce=false,popFor=null,closed,
+    isAdmin=false,myName=store.get('name',null),es=null,pending=null,ptrDown=false,kickT=0;
 try{closed=new Set(JSON.parse(store.get('closed','[]')))}catch(e){closed=new Set()}
 let cid=store.get('cid','');if(!cid){cid=Math.random().toString(36).slice(2)+Date.now().toString(36);store.set('cid',cid)}
 // 강사용 주소(#admin=...)로 들어오면 값을 기억해 두고 주소창에서는 지운다
@@ -1570,15 +1670,15 @@ function fmt(ms,full){
   return full||d.toDateString()!==new Date().toDateString()?d.toLocaleDateString('ko-KR',{month:'numeric',day:'numeric'})+' '+t:t;
 }
 
-function setFs(n){fs=Math.min(28,Math.max(10,n));const r=document.documentElement.style;r.setProperty('--fs',fs+'px');r.setProperty('--lh',Math.round(fs*1.55)+'px');store.set('fs',fs)}
+function setFs(n){fs=Math.min(28,Math.max(10,n));const r=document.documentElement.style;r.setProperty('--fs',fs+'px');r.setProperty('--lh',Math.round(fs*1.55)+'px');store.set('fs',fs);$('fsv').textContent=fs}
 function setSw(n){sw=Math.min(Math.max(180,n),Math.max(240,innerWidth*.6));document.documentElement.style.setProperty('--sw',sw+'px')}
 function setTheme(t){document.documentElement.dataset.theme=t;$('hl-dark').disabled=t==='light';$('hl-light').disabled=t!=='light';store.set('theme',t)}
 function setWrap(v){wrap=v;$('code').classList.toggle('wrap',v);store.set('wrap',v?'1':'0')}
 function setFollow(v){follow=v;$('follow').classList.toggle('on',v);if(v)hidePill()}
-function hidePill(){$('pill').style.display='none';pillPath=null;pillPoint=false}
-function showPill(path,text,pt){pillPath=path;pillPoint=!!pt;$('pill').textContent=text;$('pill').style.display='block'}
+function hidePill(){$('pill').style.display='none';pillPath=null}
+function showPill(path,text){pillPath=path;$('pill').textContent=text;$('pill').style.display='block'}
 function saveClosed(){store.set('closed',JSON.stringify([...closed].slice(0,5000)))}
-// 파일 탐색기에서 열려 있는 폴더를 한 번에 모두 접는다 (내 자료 보기에서만 버튼이 보인다)
+// 파일 탐색기에서 열려 있는 폴더를 한 번에 모두 접는다
 function collapseAll(){S.dirs.forEach(d=>closed.add(d));saveClosed();renderNav();$('nav').scrollTop=0}
 
 function pop(btn,html,onclick){
@@ -1949,6 +2049,7 @@ function sendPoint(n){
 }
 async function load(path,o={}){
   const seq=++loadSeq,v=o.v||null;
+  pending=null;$('defer').style.display='none';
   let d;
   try{
     const r=await fetch(o.diff?'/api/diff?path='+enc(path)+'&a='+o.diff:'/api/doc?path='+enc(path)+(v?'&v='+v:''));
@@ -1987,18 +2088,41 @@ async function onFiles(d){
   renderConn();
   if(cur&&!(cur in mt))clearView();
   if(!started){started=true;const first=S.last||(S.files[0]&&S.files[0][0]);if(first)return load(first,{reveal:true});return renderNav()}
-  if(d.init){if(cur&&!curV&&doc&&mt[cur]!==doc.mt)return load(cur,{keep:true});return renderNav()}
+  if(d.init){if(cur&&!curV&&doc&&mt[cur]!==doc.mt)return refresh(cur,{keep:true});return renderNav()}
   if(!ch.length)return renderNav();
-  if(follow&&d.last)return load(d.last,{keep:true,reveal:true});
+  if(follow&&d.last)return refresh(d.last,{keep:true,reveal:true});
   if(d.last&&(d.last!==cur||curV))showPill(d.last,(priv?'바뀐 파일: ':'강사가 수정 중: ')+d.last+'  →');
-  if(cur&&!curV&&ch.some(c=>c[0]===cur))return load(cur,{keep:true});
+  if(cur&&!curV&&ch.some(c=>c[0]===cur))return refresh(cur,{keep:true});
   renderNav();
 }
-async function onPoint(init){
+// 강사가 가리키면 화면을 옮기지 않고 알림만 띄운다. 알림을 누르면 그 자리로 간다
+function onPoint(){
   const p=S.point;
-  if(!p||init||isAdmin||!started)return applyPoint();
-  if(follow){if(p.path in mt)await load(p.path,{keep:true,point:true})}
-  else{applyPoint();showPill(p.path,'강사가 가리키는 곳 보기  →',true)}
+  applyPoint();
+  if(!p||isAdmin||!started||priv||!(p.path in mt)){$('ptoast').style.display='none';return}
+  $('pttext').textContent='강사가 가리키는 곳: '+p.path.split('/').pop()+' · '+p.n+(p.path.endsWith('.ipynb')?'번째 셀':'번째 줄');
+  const t=$('ptoast');t.style.display='none';void t.offsetWidth;t.style.display='flex';     // 새로 가리킬 때마다 다시 눈에 띄게
+}
+function goPoint(){
+  const p=S.point;$('ptoast').style.display='none';
+  if(p&&p.path in mt)load(p.path,{keep:true,point:true});
+}
+// 학생이 코드를 드래그해 고르는 중에 다시 그리면 고른 자리가 사라진다. 고르는 동안은 새 내용을 미뤄 둔다
+function selecting(){
+  if(ptrDown)return true;
+  const s=getSelection();
+  return !!s&&s.rangeCount>0&&!s.isCollapsed&&($('scroll').contains(s.anchorNode)||$('scroll').contains(s.focusNode));
+}
+function refresh(path,o){
+  if(!selecting())return load(path,o);
+  pending=[path,{...(pending&&pending[0]===path?pending[1]:{}),...o}];
+  $('defer').style.display='flex';
+  renderNav();
+}
+function flush(){const p=pending;if(p)load(p[0],p[1])}
+function kick(){       // 선택이 풀리면 잠깐 뒤에 반영한다
+  if(!pending)return;
+  clearTimeout(kickT);kickT=setTimeout(()=>{if(pending&&!selecting())flush()},300);
 }
 async function onEvent(d){
   let pt=false;
@@ -2007,7 +2131,8 @@ async function onEvent(d){
   if('point' in d){pt=(d.point&&d.point.id)!==(S.point&&S.point.id);S.point=d.point}
   renderConn();
   if(d.v!=null)await onFiles(d);
-  if(pt)await onPoint(!!d.init);
+  if(pt)onPoint();
+  if(d.mseq!=null&&d.mseq!==mseq&&!priv){const first=mseq===null;mseq=d.mseq;await onMsgs(first)}
 }
 function connect(){
   if(es)es.close();
@@ -2024,13 +2149,11 @@ async function copyText(t){
 
 function viewMenu(){
   const ck=v=>`<span class="ck">${v?'✓':''}</span>`,light=document.documentElement.dataset.theme==='light';
-  pop($('view'),`<div class="fsrow"><span>글자 크기</span><button class="icon" data-a="minus" aria-label="글자 작게">A-</button><b>${fs}</b><button class="icon" data-a="plus" aria-label="글자 크게">A+</button></div>
-<div class="mi" data-a="wrap">${ck(wrap)}<span>긴 줄 줄바꿈</span></div>
+  pop($('view'),`<div class="mi" data-a="wrap">${ck(wrap)}<span>긴 줄 줄바꿈</span></div>
 <div class="mi" data-a="chg">${ck(showChg)}<span>바뀐 곳 표시</span></div>
 <div class="mi" data-a="theme">${ck(light)}<span>밝은 화면</span></div>`,e=>{
     const a=(e.target.closest('[data-a]')||{dataset:{}}).dataset.a;if(!a)return;
-    if(a==='plus')setFs(fs+1);else if(a==='minus')setFs(fs-1);
-    else if(a==='wrap')setWrap(!wrap);
+    if(a==='wrap')setWrap(!wrap);
     else if(a==='theme')setTheme(light?'dark':'light');
     else if(a==='chg'){showChg=!showChg;store.set('chg',showChg?'1':'0');if(doc)render()}
     viewMenu();
@@ -2048,6 +2171,100 @@ async function histMenu(){
     if(c)return load(path,{diff:+c.dataset.c});
     load(path,{v:+m.dataset.v||null,keep:true});
   });
+}
+// 팝업 메시지: 강사가 보낸 링크, 코드, 마크다운을 학생 화면에 띄운다
+let M=[],mseq=null,mSeen=+store.get('mseen',0)||0,mOn=flag('mpop',1),mShown=null,mRaw=false,cKind='code',cPicked=false;
+const KIND={link:'링크',code:'코드',md:'마크다운',text:'글'};
+function setMOn(v){
+  mOn=v;store.set('mpop',v?'1':'0');
+  $('mtog').classList.toggle('on',v);$('mtog').textContent=v?'팝업 켬':'팝업 끔';
+  $('mtog').title=v?'팝업 메시지가 오면 바로 엽니다. 누르면 끕니다':'팝업 메시지가 와도 열지 않고 종 모양에 개수만 표시합니다. 누르면 켭니다';
+}
+function renderMCount(){
+  const n=isAdmin?0:M.filter(m=>m.id>mSeen).length;
+  $('mcount').textContent=n>9?'9+':n;$('mcount').style.display=n?'block':'none';
+}
+function markRead(){if(M.length){mSeen=Math.max(mSeen,M[M.length-1].id);store.set('mseen',mSeen)}renderMCount()}
+async function onMsgs(first){
+  let r;try{r=await (await fetch('/api/msgs')).json()}catch(e){return}
+  M=r.msgs||[];
+  if(mShown&&!M.some(m=>m.id===mShown))closeMsg();     // 강사가 지운 메시지
+  const fresh=M.filter(m=>m.id>mSeen),last=fresh[fresh.length-1];
+  renderMCount();
+  if(!last||isAdmin)return;
+  if(first&&Date.now()-last.id>600000)return;            // 들어오기 한참 전에 온 것은 개수만 보여준다
+  if(mOn)return showMsg(last);
+  const b=$('mbox');b.classList.remove('ring');void b.offsetWidth;b.classList.add('ring');
+}
+const linkify=t=>esc(t).replace(/https?:\/\/[^\s<>"]+/g,u=>`<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+function hlCode(t,lang){
+  if(window.hljs&&t.length<100000){try{
+    if(lang&&hljs.getLanguage(lang))return hljs.highlight(t,{language:lang}).value;
+    if(!lang&&t.length<20000)return hljs.highlightAuto(t).value;
+  }catch(e){}}
+  return esc(t);
+}
+async function showMsg(m){
+  mShown=m.id;mRaw=false;markRead();
+  if(m.kind==='md')await mdLibs();
+  if(mShown!==m.id)return;
+  $('mtime').textContent=KIND[m.kind]+' · '+fmt(m.id);
+  paintMsg(m);closePop();$('mmodal').style.display='flex';
+  const b=$('mbtns').querySelector('.big');if(b)b.focus();
+}
+function paintMsg(m){
+  const b=$('mbody'),btn=[];
+  if(m.kind==='link'&&/^https?:\/\//i.test(m.text)){
+    const u=esc(m.text);
+    b.innerHTML=`<a class="mlink" href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`;
+    btn.push('<button data-a="copy">주소 복사</button>',`<a class="big" href="${u}" target="_blank" rel="noopener noreferrer">새 탭에서 열기</a>`);
+  }else{
+    if(m.kind==='code')b.innerHTML='<pre class="mcode"><code>'+hlCode(m.text,m.lang)+'</code></pre>';
+    else if(m.kind==='md'&&!mRaw){
+      const h=mdHtml(m.text);
+      b.innerHTML='<div class="cell md doc">'+(h===null?'<pre class="mtext">'+esc(m.text)+'</pre>':h)+'</div>';
+      polish(b);
+      b.querySelectorAll('a[href]:not([target])').forEach(a=>a.addEventListener('click',closeMsg));   // 폴더 안 문서 링크는 창을 닫고 연다
+    }
+    else if(m.kind==='md')b.innerHTML='<pre class="mcode">'+esc(m.text)+'</pre>';
+    else b.innerHTML='<pre class="mtext">'+linkify(m.text)+'</pre>';
+    if(m.kind==='md')btn.push(`<button data-a="raw">${mRaw?'그려진 모습 보기':'원문 보기'}</button>`);
+    btn.push('<button class="big on" data-a="copy">'+(m.kind==='md'?'원문 복사':'복사')+'</button>');
+  }
+  $('mbtns').innerHTML=btn.join('');
+}
+function closeMsg(){$('mmodal').style.display='none';mShown=null}
+function msgMenu(){
+  if(toggled($('mbox')))return;
+  const rows=M.slice().reverse().map(m=>`<div class="mi" data-m="${m.id}"><b class="ck new">${!isAdmin&&m.id>mSeen?'●':''}</b><span class="mprev">${esc(m.text.replace(/\s+/g,' ').slice(0,80))}</span><i>${KIND[m.kind]} · ${esc(fmt(m.id))}</i>${isAdmin?`<button data-del="${m.id}" title="학생 화면의 목록에서도 지웁니다">지우기</button>`:''}</div>`).join('');
+  pop($('mbox'),'<div class="ph">팝업 메시지</div>'+(rows||'<div class="ph">아직 받은 팝업 메시지가 없습니다</div>')+
+    (isAdmin?'':`<div class="mi" data-tog="1" style="border-top:1px solid var(--line);margin-top:4px"><b class="ck">${mOn?'✓':''}</b><span>팝업 메시지 바로 열기</span></div>`),e=>{
+    const d=e.target.closest('[data-del]');
+    if(d){closePop();return post('/api/msg',{del:+d.dataset.del})}
+    if(e.target.closest('[data-tog]')){setMOn(!mOn);closePop();return msgMenu()}
+    const r=e.target.closest('[data-m]'),m=r&&M.find(x=>x.id===+r.dataset.m);
+    if(m)showMsg(m);
+  });
+}
+function guessKind(t){
+  t=t.trim();
+  if(/^https?:\/\/\S+$/i.test(t))return 'link';
+  if(/^#{1,6}\s|^```|^\s*[-*+]\s|^>\s|\[[^\]\n]+\]\([^)\n]+\)|^\|.*\|\s*$/m.test(t))return 'md';
+  return 'code';
+}
+function setKind(k){cKind=k;$('ckind').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.k===k));$('clang').style.visibility=k==='code'?'':'hidden'}
+function composeModal(){$('cerr').textContent='';setKind(cPicked?cKind:guessKind($('ctext').value));$('cmodal').style.display='flex';$('ctext').focus()}
+async function sendMsg(){
+  const text=$('ctext').value;
+  if(!text.trim()){$('cerr').textContent='보낼 내용을 넣으세요.';return}
+  if(text.length>100000){$('cerr').textContent='너무 깁니다. 100,000자까지 보낼 수 있습니다.';return}
+  $('csend').disabled=true;
+  let r=null;
+  try{r=await (await fetch('/api/msg',{method:'POST',headers:{...ah(),'Content-Type':'application/json'},body:JSON.stringify({kind:cKind,text,lang:$('clang').value})})).json()}catch(e){}
+  $('csend').disabled=false;
+  if(!r){$('cerr').textContent='보내지 못했습니다. 강사용 주소로 열었는지, 연결은 괜찮은지 확인하세요.';return}
+  if(!r.ok){$('cerr').textContent=r.msg;return}
+  $('ctext').value='';$('clang').value='';cPicked=false;$('cmodal').style.display='none';
 }
 async function viewerMenu(){
   if(!isAdmin||toggled($('viewers')))return;
@@ -2106,7 +2323,36 @@ $('side').onclick=()=>document.body.classList.toggle('noside');
 $('shade').onclick=()=>document.body.classList.add('noside');
 $('follow').onclick=()=>{setFollow(!follow);if(follow&&S.last&&(S.last!==cur||curV))load(S.last,{reveal:true})};
 $('latest').onclick=()=>{if(cur)load(cur,{keep:true})};
-$('pill').onclick=()=>{const p=pillPath,pt=pillPoint;setFollow(true);if(p)load(p,pt?{point:true}:{reveal:true})};
+$('pill').onclick=()=>{const p=pillPath;setFollow(true);if(p)load(p,{reveal:true})};
+$('ptoast').onclick=e=>{if(e.target.closest('#ptx'))$('ptoast').style.display='none';else goPoint()};
+$('defergo').onclick=flush;
+$('scroll').addEventListener('pointerdown',e=>{if(e.button===0)ptrDown=true});
+addEventListener('pointerup',()=>{ptrDown=false;kick()});
+addEventListener('pointercancel',()=>{ptrDown=false;kick()});
+addEventListener('blur',()=>{ptrDown=false});
+document.addEventListener('selectionchange',kick);
+document.addEventListener('copy',()=>{if(pending)setTimeout(flush,1000)});     // 복사했으면 1초 뒤 반영
+$('fsm').onclick=()=>setFs(fs-1);
+$('fsp').onclick=()=>setFs(fs+1);
+$('mtog').onclick=()=>setMOn(!mOn);
+$('mbox').onclick=msgMenu;
+$('mx').onclick=closeMsg;
+$('mmodal').onclick=e=>{if(e.target===$('mmodal'))closeMsg()};
+$('mbtns').onclick=async e=>{
+  const a=e.target.closest('[data-a]'),m=M.find(x=>x.id===mShown);if(!a||!m)return;
+  if(a.dataset.a==='raw'){mRaw=!mRaw;return paintMsg(m)}
+  const was=a.dataset.l||(a.dataset.l=a.textContent),ok=await copyText(m.text);    // 두 번 눌러도 원래 이름으로 돌아오게
+  a.textContent=ok?'복사됨 ✓':'복사 실패';clearTimeout(a._t);a._t=setTimeout(()=>{a.textContent=was},1500);
+};
+$('msend').onclick=composeModal;
+$('ckind').onclick=e=>{const b=e.target.closest('[data-k]');if(b){cPicked=true;setKind(b.dataset.k)}};
+$('ctext').oninput=()=>{if(!cPicked)setKind(guessKind($('ctext').value));$('cerr').textContent=''};
+$('ctext').onkeydown=e=>{
+  if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendMsg()}
+  else if(e.key==='Tab'&&!e.shiftKey){e.preventDefault();document.execCommand('insertText',false,'\t')}    // 코드 들여쓰기
+};
+$('csend').onclick=sendMsg;
+$('ccancel').onclick=()=>$('cmodal').style.display='none';
 $('join').onclick=joinModal;
 $('jclose').onclick=()=>$('modal').style.display='none';
 $('modal').onclick=e=>{if(e.target===$('modal'))$('modal').style.display='none'};
@@ -2125,11 +2371,13 @@ document.addEventListener('keydown',e=>{
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();document.body.classList.remove('noside');$('q').focus();$('q').select()}
   else if(e.key==='Escape'){
     if(popFor)closePop();
+    else if($('mmodal').style.display==='flex')closeMsg();
+    else if($('cmodal').style.display==='flex')$('cmodal').style.display='none';
     else if($('modal').style.display==='flex')$('modal').style.display='none';
     else if(document.activeElement===$('q')){$('q').value='';runSearch();$('q').blur()}
   }
 });
-setFs(fs);setSw(sw);setWrap(wrap);setTheme(store.get('theme','dark'));
+setFs(fs);setSw(sw);setWrap(wrap);setTheme(store.get('theme','dark'));setMOn(mOn);
 if(innerWidth<=760)document.body.classList.add('noside');
 $('quit').onclick=async()=>{
   if(!confirm('내 자료 보기를 끝낼까요?'))return;
@@ -2176,6 +2424,7 @@ if(priv){setFollow(false);document.title=APP;fetch('/api/git').then(r=>r.json())
 (async()=>{
   if(adm){try{isAdmin=!!(await (await fetch('/api/admin',{headers:ah()})).json()).ok}catch(e){}}
   document.body.classList.toggle('admin',isAdmin);
+  renderMCount();
   connect();
   if(!priv&&!isAdmin&&myName===null)nameModal();     // 처음 들어온 학생에게만 이름을 묻는다
 })();
@@ -2380,7 +2629,7 @@ def main(argv=None):
     threading.Thread(target=watcher, daemon=True).start()
     threading.Thread(target=prefetch, daemon=True).start()
     print(f"공유 폴더: {ROOT}")
-    print(f"강사용 주소:  http://localhost:{port}/#admin={ADMIN}  (일시정지, 여기 보세요)")
+    print(f"강사용 주소:  http://localhost:{port}/#admin={ADMIN}  (일시정지, 여기 보세요, 팝업 메시지)")
     print(f"학생 접속용:  {JOIN_URL}  (같은 Wi-Fi)")
     print("저장 이력: " + (str(HIST_DIR) if HIST_DIR else "디스크에 남기지 않음"))
     print("종료: Ctrl+C", flush=True)
