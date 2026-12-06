@@ -324,7 +324,8 @@ class ServerTest(unittest.TestCase):
         out = subprocess.run([sys.executable, str(HERE / "live_code.py"), "--release-notes", lc.VERSION],
                              capture_output=True, env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=20)
         self.assertEqual(out.returncode, 0)
-        self.assertEqual(out.stdout.decode("utf-8").strip(), lc.release_notes(lc.VERSION))
+        # Windows에서는 print가 줄 끝을 \r\n으로 쓴다
+        self.assertEqual(out.stdout.decode("utf-8").replace("\r\n", "\n").strip(), lc.release_notes(lc.VERSION))
 
     def test_no_images_for_students(self):
         (self.root / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")

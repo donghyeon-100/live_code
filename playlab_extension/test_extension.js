@@ -297,6 +297,10 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
       ok((await api.update(true)) === "off" && feed.hits === h0, "업데이트: 꺼 두면 묻지 않음");
     } finally { up.close(); delete process.env.LIVE_CODE_EXT_UPDATE_URL; process.env.LIVE_CODE_EXT_UPDATE = "0"; }
   } catch (e) { console.log("ERROR " + (e.stack || e.message) + "\n마지막 오류: " + JSON.stringify(last("error") || null)); failed++; }
-  finally { for (const x of ctx.subscriptions) x.dispose(); if (ext) ext.deactivate(); srv.kill(); await sleep(300); fs.rmSync(tmp, { recursive: true, force: true }); }
+  finally { for (const x of ctx.subscriptions) x.dispose(); if (ext) ext.deactivate();
+    // Windows에서는 srv.kill()이 uv만 끝내고 그 아래 파이썬 서버가 남아 임시 폴더를 잡고 있다. 딸린 프로세스까지 끝낸다
+    if (process.platform === "win32") require("node:child_process").spawnSync("taskkill", ["/pid", String(srv.pid), "/T", "/F"], { stdio: "ignore" }); else srv.kill();
+    await sleep(300);
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch (e) { console.log("임시 폴더를 지우지 못했습니다: " + tmp); } }
   console.log(failed ? `실패 ${failed}개 (통과 ${passed}개)` : `모두 통과 (${passed}개)`); process.exit(failed ? 1 : 0);
 })();
