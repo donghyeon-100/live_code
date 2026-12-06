@@ -22,7 +22,9 @@
 uv run --no-project live_code_app.pyw            # 실행 창
 uv run --no-project live_code.py <폴더> --port 8000   # 콘솔에서 서버만
 uv run --no-project my_notes.pyw [폴더]                # 내 자료 보기 (강사만, 이 PC에서만)
-uv run --no-project python -m unittest test_live_code # 테스트 (40개, 20초쯤)
+uv run --no-project python -m unittest test_live_code # 테스트 (43개, 20초쯤)
+uv run --no-project live_code.py --version             # 버전
+uv run --no-project live_code.py --release-notes [버전] # 업데이트 내역(마크다운)
 ```
 
 서버를 콘솔에서 띄우면 강사용 주소(`http://localhost:8000/#admin=...`)가 출력된다. 이 주소로 열어야 일시정지, "여기 보세요", 팝업 메시지 보내기가 보인다.
@@ -125,6 +127,28 @@ mac에서 확인한 것: `14_aws` 폴더를 띄워 3일차 교안(392KB)을 열�
 확인한 것(Windows, 8137 포트 연습 폴더): 테스트 1개 추가(전체 40개 통과), 브라우저에서 강사·학생 화면을 함께 띄워 코드·링크·마크다운 팝업, 팝업 끔일 때 종 개수와 목록, 복사 버튼, 여기 보세요 알림과 이동, 드래그한 채로 저장 → 선택 유지 → 선택 해제·복사 이벤트로 반영, 폰 너비(375px)에서 오른쪽 버튼.
 
 확인하지 못한 것: 실제 키보드 Ctrl+C로 복사했을 때 반영(자동화 도구의 키 입력은 브라우저 복사 이벤트를 일으키지 않아 이벤트를 직접 일으켜 확인했다), 실제 학생 기기(휴대폰 길게 눌러 선택), http 주소(보안 연결 아님)에서 팝업 "복사" 버튼(`execCommand` 대체 경로), mac.
+
+## 버전과 업데이트 내역 (2026-12-06)
+
+| 항목 | 내용 |
+|---|---|
+| 데이터 | `live_code.py` 위쪽의 `VERSION`과 `RELEASES`(최신이 맨 위). 화면과 GitHub 릴리즈 글이 모두 여기서 나온다 |
+| 화면 | 왼쪽 위 이름 옆의 버전 번호(`#ver`)를 누르면 "업데이트 내역" 창이 뜬다(`relModal`, `GET /api/releases`). 학생 공유와 내 자료 보기 모두에 있다. 강사 화면과 내 자료 보기에서는 본 적 없는 버전이면 번호 옆에 점이 뜨고(`localStorage verseen`), 창을 열면 사라진다 |
+| API | `/api/state`와 `/api/status`에 `ver`가 들어간다 |
+| 콘솔 | `--version`, `--release-notes [버전]`. 버전을 주면 그 버전의 항목만 찍는다(GitHub 릴리즈 본문용) |
+| 실행 창 | 버전을 보여주지 않는다. 창 제목은 건드리지 않았다 |
+
+새 버전을 낼 때:
+
+1. `VERSION`을 올리고 `RELEASES` 맨 위에 한 덩어리를 더한다(테스트가 순서와 `VERSION` 일치를 본다). 기능이 늘면 가운데 숫자, 고치기만 했으면 끝 숫자를 올린다.
+2. 커밋하고 푸시한다.
+3. `gh release create v1.5.0 --title "v1.5.0 업데이트 내역 보기" --notes "$(uv run --no-project live_code.py --release-notes 1.5.0)"`
+
+지난 버전의 태그는 v1.0.0 `00396be`, v1.1.0 `6ec6bed`, v1.2.0 `9792af8`, v1.3.0 `eb90c7f`, v1.4.0 `e0d4e3a`에 붙인다. 날짜는 그 커밋의 날짜다.
+
+mac에서 확인한 것: 테스트 3개 추가(전체 43개 통과), 브라우저에서 강사 화면(점 → 창 열기 → 점 사라짐 → Esc로 닫기), 학생 화면(점 없음), 내 자료 보기, 폰 너비(375px).
+
+확인하지 못한 것: Windows, Safari.
 
 ## 직접 눌러 보지 못한 것
 

@@ -166,6 +166,24 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(self.add("a\nB\nc\n", 100).at, 2)
 
 
+class ReleaseTest(unittest.TestCase):
+    def test_newest_first_and_matches_version(self):
+        vs = [tuple(map(int, r["v"].split("."))) for r in lc.RELEASES]
+        self.assertEqual(vs, sorted(vs, reverse=True))
+        self.assertEqual(len(set(vs)), len(vs))
+        self.assertEqual(lc.RELEASES[0]["v"], lc.VERSION)
+        for r in lc.RELEASES:
+            self.assertRegex(r["date"], r"^\d{4}-\d{2}-\d{2}$")
+            self.assertTrue(r["title"] and r["items"])
+
+    def test_notes_for_github(self):
+        one = lc.release_notes("v" + lc.VERSION)
+        self.assertEqual(one.count("\n") + 1, len(lc.RELEASES[0]["items"]))
+        self.assertTrue(one.startswith("- "))
+        self.assertEqual(lc.release_notes("0.0.1"), "")
+        self.assertEqual(lc.release_notes().count("## v"), len(lc.RELEASES))
+
+
 class AppTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -295,6 +313,18 @@ class ServerTest(unittest.TestCase):
                 pass
             time.sleep(0.1)
         raise AssertionError(msg)
+
+    def test_0_release_info(self):
+        code, d = self.get("/api/releases")
+        self.assertEqual(code, 200)
+        self.assertEqual(d["version"], lc.VERSION)
+        self.assertEqual([r["v"] for r in d["releases"]], [r["v"] for r in lc.RELEASES])
+        self.assertEqual(self.get("/api/state")[1]["ver"], lc.VERSION)
+        self.assertEqual(self.get("/api/status")[1]["ver"], lc.VERSION)
+        out = subprocess.run([sys.executable, str(HERE / "live_code.py"), "--release-notes", lc.VERSION],
+                             capture_output=True, env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=20)
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(out.stdout.decode("utf-8").strip(), lc.release_notes(lc.VERSION))
 
     def test_no_images_for_students(self):
         (self.root / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -456,6 +486,7 @@ class PrivateTest(unittest.TestCase):
         self.assertEqual(st["join"], "")                    # 학생에게 알려 줄 주소가 없다
         self.assertIn(b'<body class="private">', self.req("/")[1])
         self.assertEqual(self.req("/api/msgs")[0], 404)       # 팝업 메시지는 학생 공유에서만 쓴다
+        self.assertEqual(json.loads(self.req("/api/releases")[1])["version"], lc.VERSION)
         # 터널이나 다른 이름으로 들어온 요청은 받지 않는다
         self.assertEqual(self.req("/api/state", {"Host": f"example.com:{self.port}"})[0], 403)
         self.assertEqual(self.req("/api/state", {"Cf-Connecting-Ip": "1.2.3.4"})[0], 403)

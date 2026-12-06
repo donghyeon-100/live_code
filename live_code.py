@@ -76,6 +76,56 @@ LIBS += ["KaTeX/0.16.9/fonts/KaTeX_%s.woff2" % n for n in (
     "Script-Regular Size1-Regular Size2-Regular Size3-Regular Size4-Regular Typewriter-Regular").split()]
 LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
 
+# 버전과 업데이트 내역. 새 버전을 낼 때 VERSION을 올리고 RELEASES 맨 위에 한 덩어리를 더한다.
+# 화면의 "업데이트 내역"과 GitHub 릴리즈 글(--release-notes)이 모두 이 목록에서 나온다
+VERSION = "1.5.0"
+RELEASES = [
+    {"v": "1.5.0", "date": "2026-12-06", "title": "업데이트 내역 보기", "items": [
+        "화면 왼쪽 위의 버전 번호를 누르면 업데이트 내역이 나옵니다",
+        "버전이 바뀐 뒤 처음 열면 강사 화면과 내 자료 보기의 버전 번호 옆에 점이 뜹니다",
+        "콘솔에서 --version으로 버전을, --release-notes로 업데이트 내역을 볼 수 있습니다",
+    ]},
+    {"v": "1.4.0", "date": "2026-12-06", "title": "학생 화면: 팝업 메시지와 여기 보세요 알림", "items": [
+        "팝업 메시지: 강사가 링크, 코드, 마크다운, 글을 접속한 학생 모두에게 띄웁니다. 학생은 복사 버튼으로 가져가고, 팝업을 꺼 두면 종 모양에 안 읽은 개수만 뜹니다",
+        "여기 보세요: 학생 화면을 옮기지 않고 알림만 띄웁니다. 알림을 누르면 그 줄로 갑니다",
+        "학생이 코드를 드래그하는 동안에는 새로 저장된 내용을 미뤄 두었다가 선택이 풀리면 반영합니다",
+        "글자 크기 버튼을 오른쪽 위에 늘 보이게 꺼냈습니다",
+        "폴더 모두 접기 버튼이 학생 화면에도 보입니다",
+    ]},
+    {"v": "1.3.0", "date": "2026-12-06", "title": "내 자료 보기: 자료 받기와 모두 접기", "items": [
+        "자료 받기: 보고 있는 폴더가 git 저장소이면 화면에서 최신 자료를 받습니다(git pull). 이 PC에서 고친 파일과 겹치면 받지 않고 이유를 알립니다",
+        "열린 폴더를 한 번에 접는 모두 접기 버튼",
+        "Windows에서 같은 포트에 서버가 여러 개 겹쳐 뜨던 문제를 고쳤습니다",
+    ]},
+    {"v": "1.2.0", "date": "2026-12-01", "title": "내 자료 보기", "items": [
+        "내 자료 보기: 강사가 자기 수업 자료를 이 PC에서만 봅니다. 다른 PC에서는 접속되지 않고, 내 자료로 연 폴더는 학생 공유로 시작할 수 없습니다",
+        "화면에서 폴더를 바꿀 수 있습니다",
+        "마크다운의 콜아웃을 상자로 그리고, 옵시디언 링크([[문서]], ![[그림]])를 알아봅니다",
+        "같은 폴더 안의 문서를 가리키는 링크는 화면 안에서 엽니다",
+        "내 자료 보기에서는 md에 넣은 그림이 보이고 큰 교안(2MB까지)도 열립니다",
+    ]},
+    {"v": "1.1.0", "date": "2026-11-30", "title": "mac 지원", "items": [
+        "mac에서 실행 창이 돌아갑니다. start_live_code.command를 더블클릭해 실행합니다",
+        "공유 중에 창을 닫으면 창만 숨기고, Dock 아이콘으로 다시 엽니다",
+    ]},
+    {"v": "1.0.0", "date": "2026-11-30", "title": "첫 버전", "items": [
+        "강사가 폴더에 저장한 코드를 학생 브라우저에 실시간으로 보여주는 읽기 전용 뷰어",
+        "바뀐 줄 표시, 저장 이력, 노트북(.ipynb), 검색, 내려받기",
+        "실행 창: 폴더 선택, 접속 주소와 QR, 일시정지, 접속 학생 목록",
+    ]},
+]
+
+
+def release_notes(ver=""):
+    """업데이트 내역을 마크다운으로. ver를 주면 그 버전의 항목만(GitHub 릴리즈 본문용), 없으면 전체."""
+    ver = ver.lstrip("v")
+    if ver:
+        hit = [r for r in RELEASES if r["v"] == ver]
+        return "\n".join("- " + i for i in hit[0]["items"]) if hit else ""
+    return "\n\n".join(f"## v{r['v']} · {r['date']} · {r['title']}\n\n" + "\n".join("- " + i for i in r["items"])
+                       for r in RELEASES)
+
+
 ROOT: Path
 JOIN_URL = ""
 ADMIN = ""                       # 강사만 아는 값. 일시정지, "여기 보세요", 팝업 메시지에 필요하다
@@ -1067,7 +1117,7 @@ class Handler(BaseHTTPRequestHandler):
                         "files": [[k, v[0] // 1_000_000] for k, v in sorted(state["files"].items())],
                         "dirs": state["dirs"], "last": state["last"], "viewers": len(viewers),
                         "paused": state["paused"], "point": state["point"], "private": PRIVATE,
-                        "mseq": state["mseq"]}
+                        "mseq": state["mseq"], "ver": VERSION}
             return self.send_json(body)
         if route == "/api/status":   # 실행 창(live_code_app.pyw)이 1초마다 묻는다
             with cond:
@@ -1076,7 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = {"root": ROOT.name, "join": JOIN_URL, "viewers": len(viewers),
                         "files": len(state["files"]), "last": last, "paused": state["paused"],
                         "offline": state["offline"], "saved": HIST_DIR is not None,
-                        "last_ms": sig[0] // 1_000_000 if sig else None, "private": PRIVATE}
+                        "last_ms": sig[0] // 1_000_000 if sig else None, "private": PRIVATE, "ver": VERSION}
             if PRIVATE:
                 body["path"] = str(ROOT)
             if self.is_admin():
@@ -1084,6 +1134,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(body)
         if route == "/api/admin":
             return self.send_json({"ok": self.is_admin()})
+        if route == "/api/releases":
+            return self.send_json({"version": VERSION, "releases": RELEASES})
         if route == "/api/folders" and PRIVATE:
             return self.send_json(self.folders())
         if route == "/api/git" and PRIVATE:
@@ -1379,6 +1431,17 @@ body.noside aside,body.noside #grip{display:none}
 .dot.off{background:var(--bad)}
 body.paused .dot:not(.off){background:var(--warn)}
 .conn{font-weight:400;font-size:11px;color:var(--mut);white-space:nowrap}
+#ver{position:relative;height:20px;padding:0 6px;font-size:11px;font-weight:400;color:var(--mut);letter-spacing:0}
+#ver:hover{color:var(--fg)}
+#ver.new::after{content:"";position:absolute;top:-3px;right:-3px;width:7px;height:7px;border-radius:50%;background:var(--acc)}
+#rbody{overflow:auto;min-height:0;flex:1 1 auto}
+.rel{padding:12px 0;border-top:1px solid var(--line)}
+.rel:first-child{border-top:0;padding-top:0}
+.rel h3{margin:0 0 6px;font-size:14px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.rel h3 b{font-family:var(--mono)}
+.rel h3 i{font-style:normal;font-weight:400;font-size:12px;color:var(--mut)}
+.rel h3 em{font-style:normal;font-weight:600;font-size:11px;color:var(--acc);border:1px solid var(--acc);border-radius:10px;padding:0 7px}
+.rel ul{margin:0;padding-left:20px;line-height:1.6;font-size:13.5px}
 .search{padding:0 12px 10px;position:relative}
 .search input,.card input{width:100%;height:30px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:0 26px 0 10px;font:inherit;outline:none}
 .search input:focus,.card input:focus{border-color:var(--acc)}
@@ -1592,7 +1655,7 @@ button.big.on{background:var(--acc);color:#fff}
 }
 </style></head><body>
 <aside>
-  <div class="brand"><span class="dot" id="dot"></span><span class="name" id="root">Live Code</span><span class="conn" id="conn"></span></div>
+  <div class="brand"><span class="dot" id="dot"></span><span class="name" id="root">Live Code</span><span class="conn" id="conn"></span><button id="ver" title="업데이트 내역" aria-label="업데이트 내역" style="display:none"></button></div>
   <div class="search"><input id="q" placeholder="파일·내용 검색  (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="파일·내용 검색"><b id="qx">✕</b><button class="icon" id="collapse" title="열린 폴더 모두 접기" aria-label="열린 폴더 모두 접기"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5l4 4 4-4M4 13.5l4-4 4 4"/></svg></button></div>
   <div id="nav"></div>
   <div class="foot"><span id="viewers"></span><button id="me" title="강사에게 보이는 내 이름 바꾸기">이름 입력</button><button id="join" title="학생에게 보여줄 접속 주소와 QR 코드">접속 QR</button><span id="privnote" title="이 PC의 브라우저에서만 열립니다">학생에게 공유 안 됨</span><button id="gitpull" title="이 폴더에서 git pull을 해서 최신 자료를 받습니다">자료 받기</button><button id="fold" title="볼 폴더를 바꿉니다">폴더 바꾸기</button><button id="quit" title="내 자료 보기를 끝냅니다">끝내기</button></div>
@@ -1635,6 +1698,7 @@ button.big.on{background:var(--acc);color:#fff}
 <textarea id="ctext" spellcheck="false" placeholder="링크, 코드, 마크다운을 붙여 넣으세요. 종류는 내용을 보고 고르고, 위에서 바꿀 수 있습니다." aria-label="보낼 내용"></textarea>
 <div class="crow"><input id="clang" placeholder="코드 언어 (예: python) · 비우면 자동" autocomplete="off" spellcheck="false" aria-label="코드 언어"><span id="cerr"></span></div>
 <div class="mbtns"><button id="ccancel">취소</button><button id="csend" class="big on">보내기 (Ctrl+Enter)</button></div></div></div>
+<div class="modal" id="rmodal"><div class="card wide" role="dialog" aria-label="업데이트 내역"><div class="mhead"><h2>업데이트 내역</h2><span id="rsub"></span><button class="icon" id="rx" title="닫기" aria-label="닫기">✕</button></div><div id="rbody"></div></div></div>
 <div class="modal" id="nmodal"><div class="card"><h2>이름을 알려 주세요</h2><p>강사 화면의 접속 목록에 표시됩니다</p><input id="nin" maxlength="30" autocomplete="name" aria-label="이름"><div class="btns"><button id="nok" class="on">확인</button><button id="nskip">건너뛰기</button></div></div></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -2071,7 +2135,7 @@ async function load(path,o={}){
 async function getState(){
   const keep={viewers:S.viewers,paused:S.paused,point:S.point};
   S=Object.assign(await (await fetch('/api/state')).json(),started?keep:{});
-  mt={};S.files.forEach(([p,m])=>mt[p]=m);
+  mt={};S.files.forEach(([p,m])=>mt[p]=m);paintVer();
 }
 function clearView(){
   loadSeq++;cur=null;curV=null;doc=null;copySrc='';mode='text';
@@ -2280,6 +2344,19 @@ async function joinModal(){
   for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(qr.isDark(r,c))p+=`M${c+4},${r+4}h1v1h-1z`;
   $('qr').innerHTML=`<svg viewBox="0 0 ${n+8} ${n+8}" shape-rendering="crispEdges" role="img" aria-label="접속 주소 QR 코드"><rect width="100%" height="100%" fill="#fff"/><path d="${p}" fill="#000"/></svg>`;
 }
+// 업데이트 내역. 버전 번호는 누구에게나 보이고, 새 버전 점은 강사 화면과 내 자료 보기에만 띄운다
+function paintVer(){
+  if(!S||!S.ver)return;
+  const b=$('ver');b.textContent='v'+S.ver;b.style.display='';
+  b.classList.toggle('new',(isAdmin||priv)&&store.get('verseen','')!==S.ver);
+}
+async function relModal(){
+  let d;try{d=await (await fetch('/api/releases')).json()}catch(e){return}
+  $('rsub').textContent='지금 버전 v'+d.version;
+  $('rbody').innerHTML=d.releases.map(r=>`<div class="rel"><h3><b>v${esc(r.v)}</b><span>${esc(r.title)}</span>${r.v===d.version?'<em>지금 버전</em>':''}<i>${esc(r.date)}</i></h3><ul>${r.items.map(i=>`<li>${esc(i)}</li>`).join('')}</ul></div>`).join('');
+  $('rmodal').style.display='flex';$('rbody').scrollTop=0;
+  store.set('verseen',d.version);$('ver').classList.remove('new');
+}
 function nameModal(){$('nin').value=myName||'';$('nmodal').style.display='flex';$('nin').focus()}
 function setName(v){
   const was=myName;myName=v.replace(/\s+/g,' ').trim().slice(0,30);store.set('name',myName);
@@ -2354,6 +2431,9 @@ $('ctext').onkeydown=e=>{
 $('csend').onclick=sendMsg;
 $('ccancel').onclick=()=>$('cmodal').style.display='none';
 $('join').onclick=joinModal;
+$('ver').onclick=relModal;
+$('rx').onclick=()=>$('rmodal').style.display='none';
+$('rmodal').onclick=e=>{if(e.target===$('rmodal'))$('rmodal').style.display='none'};
 $('jclose').onclick=()=>$('modal').style.display='none';
 $('modal').onclick=e=>{if(e.target===$('modal'))$('modal').style.display='none'};
 $('me').onclick=nameModal;
@@ -2373,6 +2453,7 @@ document.addEventListener('keydown',e=>{
     if(popFor)closePop();
     else if($('mmodal').style.display==='flex')closeMsg();
     else if($('cmodal').style.display==='flex')$('cmodal').style.display='none';
+    else if($('rmodal').style.display==='flex')$('rmodal').style.display='none';
     else if($('modal').style.display==='flex')$('modal').style.display='none';
     else if(document.activeElement===$('q')){$('q').value='';runSearch();$('q').blur()}
   }
@@ -2423,7 +2504,7 @@ $('fold').onclick=()=>popFor===$('fold')?closePop():folderMenu();
 if(priv){setFollow(false);document.title=APP;fetch('/api/git').then(r=>r.json()).then(g=>{document.body.classList.toggle('git',!!g.repo);if(g.branch)$('gitpull').title+=' ('+g.branch+')'}).catch(()=>{})}
 (async()=>{
   if(adm){try{isAdmin=!!(await (await fetch('/api/admin',{headers:ah()})).json()).ok}catch(e){}}
-  document.body.classList.toggle('admin',isAdmin);
+  document.body.classList.toggle('admin',isAdmin);paintVer();
   renderMCount();
   connect();
   if(!priv&&!isAdmin&&myName===null)nameModal();     // 처음 들어온 학생에게만 이름을 묻는다
@@ -2589,7 +2670,16 @@ def main(argv=None):
                     help="내 자료 보기. 이 PC의 브라우저에서만 열리고 저장 이력을 남기지 않는다")
     ap.add_argument("--pick", action="store_true", help="내 자료 보기에서 폴더를 다시 고른다")
     ap.add_argument("--open", action="store_true", help="시작하면 브라우저로 연다")
+    ap.add_argument("--version", action="version", version="Live Code " + VERSION)
+    ap.add_argument("--release-notes", nargs="?", const="", metavar="버전",
+                    help="업데이트 내역을 마크다운으로 찍고 끝낸다. 버전을 적으면 그 버전 것만")
     a = ap.parse_args(argv)
+    if a.release_notes is not None:
+        text = release_notes(a.release_notes)
+        if not text:
+            raise SystemExit(f"그런 버전이 없습니다: {a.release_notes}")
+        print(text)
+        return
     PRIVATE = a.private
     DATA_DIR = Path(a.data_dir).expanduser().resolve() if a.data_dir else default_data_dir()
     folder = a.folder
