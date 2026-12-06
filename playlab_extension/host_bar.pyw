@@ -23,6 +23,7 @@ import queue
 import signal
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -83,6 +84,55 @@ def do(name: str) -> int:
         return 1
 
 
+# ── 한글 입력 ────────────────────────────────────────────────────────────────
+# Tk는 조합 중인 글자를 이렇게 다룬다(Tk 9.0의 tkMacOSXKeyEvent.c, tkWinX.c를 읽고 안 것).
+#  · mac: 조합 중에 Enter를 누르면 글자만 확정하고 Enter는 버린다. ⌘Enter도 마찬가지다.
+#  · mac·Windows: 확정된 글자는 그때 눌려 있던 ⌘·Ctrl이 붙은 키 입력으로 들어와서 글 칸이 버린다.
+# 그래서 팝업 창이 확정된 글자를 직접 넣고, 버려진 Enter를 대신 한다.
+
+def return_down():
+    """mac에서 Enter 키가 지금 눌려 있는지. 알 수 없으면 None"""
+    try:
+        import ctypes
+        import ctypes.util
+        cg = ctypes.CDLL(ctypes.util.find_library("ApplicationServices"))
+        f = cg.CGEventSourceKeyState
+        f.restype, f.argtypes = ctypes.c_bool, [ctypes.c_int32, ctypes.c_uint16]
+        return bool(f(0, 36) or f(0, 76))    # 36 Enter, 76 숫자판 Enter
+    except Exception:
+        return None
+
+
+def ime_finish():
+    """Windows에서 조합 중인 글자를 확정시킨다"""
+    try:
+        import ctypes
+        user, imm = ctypes.windll.user32, ctypes.windll.imm32
+        user.GetFocus.restype = ctypes.c_void_p
+        imm.ImmGetContext.restype = ctypes.c_void_p
+        imm.ImmGetContext.argtypes = [ctypes.c_void_p]
+        imm.ImmNotifyIME.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+        imm.ImmReleaseContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        hwnd = user.GetFocus()
+        himc = imm.ImmGetContext(hwnd) if hwnd else None
+        if himc:
+            imm.ImmNotifyIME(himc, 0x15, 1, 0)       # NI_COMPOSITIONSTR, CPS_COMPLETE
+            imm.ImmReleaseContext(hwnd, himc)
+    except Exception:
+        pass
+
+
+def from_ime(e):
+    """이 키 입력이 입력기가 확정해 보낸 글자인지"""
+    ch = e.char or ""
+    if len(ch) != 1 or ord(ch) < 0x80:
+        return False
+    if MAC:
+        return ((e.keycode >> 24) & 0xFF) in (0x80, 0x81)
+    return bool(e.send_event)
+
+
+
 def hotkeys_windows(out: "queue.Queue") -> None:
     """Windows 전역 단축키. 다른 프로그램이 이미 쓰는 조합은 건너뛴다."""
     import ctypes
@@ -128,14 +178,33 @@ def main() -> int:
         except RuntimeError:
             q.put(("lost",))
 
+    if WIN:                                  # 배율이 100%가 아닌 화면에서 흐릿하게 늘어나지 않게 한다. 창을 만들기 전에 해야 한다
+        try:
+            import ctypes
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+    # Windows는 제목 줄이 두껍고 색이 튀어서 제목 줄 없이 그린다(끌어서 옮기기와 닫기를 직접 만든다)
+    BARE = WIN or os.environ.get("LIVE_CODE_BAR_BARE") == "1"
     root = tk.Tk()
     root.withdraw()
     root.title(TITLE)
     root.resizable(False, False)
     root.attributes("-topmost", True)
-    # 제목 줄을 얇게: Windows는 도구 창, mac은 팔레트 창(안 되면 보통 창 그대로)
-    if WIN:
-        root.attributes("-toolwindow", True)
+    try:                                     # 화면 배율. 글자와 여백을 여기에 맞춘다(mac은 Tk가 알아서 한다)
+        K = max(1.0, root.winfo_fpixels("1i") / 96.0) if WIN else 1.0
+    except tk.TclError:
+        K = 1.0
+
+    def px(n):
+        return int(round(n * K))
+    # 제목 줄을 얇게: mac은 팔레트 창(안 되면 보통 창 그대로)
+    if BARE:
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
     elif MAC:
         try:
             root.tk.call("::tk::unsupported::MacWindowStyle", "style", root._w, "utility", "closeBox")
@@ -144,15 +213,21 @@ def main() -> int:
     BG, FG, DIM, HOV, ACC, ACCH = "#1f222a", "#e7e9ee", "#8b91a0", "#30343f", "#6c5ce7", "#7f71f0"
     GREEN, AMBER, RED = "#3fbf7f", "#e0a030", "#ff6b6b"
     base = tkfont.nametofont("TkDefaultFont")
-    f_ui = base.copy(); f_ui.configure(size=-12)             # 화면 점(px) 기준. OS가 달라도 크기가 같다
-    f_b = base.copy(); f_b.configure(size=-12, weight="bold")
-    root.configure(bg=BG)
-    row = tk.Frame(root, bg=BG, padx=6, pady=4)
+    f_ui = base.copy(); f_ui.configure(size=-px(12))         # 화면 점(px) 기준. OS가 달라도 크기가 같다
+    f_b = base.copy(); f_b.configure(size=-px(12), weight="bold")
+    if WIN:                                  # 한글이 또렷한 글꼴로
+        for f in (f_ui, f_b):
+            f.configure(family="Malgun Gothic")
+    EDGE = "#3d4250"
+    root.configure(bg=EDGE if BARE else BG)
+    body = tk.Frame(root, bg=BG)
+    body.pack(padx=1 if BARE else 0, pady=1 if BARE else 0)    # 제목 줄이 없을 때는 가는 테두리
+    row = tk.Frame(body, bg=BG, padx=px(6), pady=px(4))
     row.pack()
 
     def flat(text, cmd, primary=False):      # 납작한 단추. mac의 기본 단추는 색과 크기를 바꿀 수 없어서 글자 딱지로 만든다
         n, h = (ACC, ACCH) if primary else (BG, HOV)
-        w = tk.Label(row, text=text, bg=n, fg="#ffffff" if primary else FG, font=f_b if primary else f_ui, padx=8, pady=2, cursor="hand2")
+        w = tk.Label(row, text=text, bg=n, fg="#ffffff" if primary else FG, font=f_b if primary else f_ui, padx=px(8), pady=px(2), cursor="hand2")
         w.colors = [n, h]
         w.bind("<Enter>", lambda _e: w.config(bg=w.colors[1]))
         w.bind("<Leave>", lambda _e: w.config(bg=w.colors[0]))
@@ -161,13 +236,34 @@ def main() -> int:
         w.pack(side="left", padx=1)
         return w
 
-    who = tk.Label(row, text="● 0", bg=BG, fg=GREEN, font=f_b, padx=4)
-    who.pack(side="left", padx=(0, 3))
+    who = tk.Label(row, text="● 0", bg=BG, fg=GREEN, font=f_b, padx=px(4))
+    who.pack(side="left", padx=(0, px(3)))
     b_point = flat("여기 보세요", lambda: work(ask, "point", {}), primary=True)
     b_clear = flat("지우기", lambda: work(ask, "point", {"clear": True}))
     b_pause = flat("일시정지", lambda: work(ask, "pause", {"toggle": True}))
     b_msg = flat("팝업", lambda: popup())
     b_follow = flat("따라가기", lambda: work(ask, "follow", {"on": not st["follow"]}))
+
+    note = None
+    if BARE:
+        b_x = tk.Label(row, text="✕", bg=BG, fg=DIM, font=f_ui, padx=px(6), pady=px(2), cursor="hand2")
+        b_x.bind("<Enter>", lambda _e: b_x.config(bg="#c0392b", fg="#ffffff"))
+        b_x.bind("<Leave>", lambda _e: b_x.config(bg=BG, fg=DIM))
+        b_x.bind("<ButtonRelease-1>", lambda _e: root.destroy())
+        b_x.pack(side="left", padx=(px(6), 0))
+        note = tk.Label(body, text="", bg=BG, fg=DIM, font=f_ui, anchor="w", padx=px(10), pady=px(3))
+        grab = {}
+
+        def drag_from(e):
+            grab["x"], grab["y"] = e.x_root - root.winfo_x(), e.y_root - root.winfo_y()
+
+        def drag(e):
+            if grab:
+                root.geometry(f"+{e.x_root - grab['x']}+{e.y_root - grab['y']}")
+        for w in (row, who, note):           # 빈 곳이나 접속자 수를 잡고 끌면 옮겨진다
+            w.bind("<ButtonPress-1>", drag_from)
+            w.bind("<B1-Motion>", drag)
+        who.config(cursor="fleur")
 
     def paint():                             # 켜진 것은 색으로 보인다
         who.config(fg=RED if st["err"] else AMBER if st["paused"] else GREEN)
@@ -179,10 +275,19 @@ def main() -> int:
     def calm():
         back["t"], st["err"] = None, False
         root.title(TITLE)
+        if note is not None:
+            note.pack_forget()
         paint()
 
     def say(text, kind="ok"):                # 방금 한 일은 제목 줄에 잠깐 보인다. 창이 얇게 남는다
-        root.title((("⚠ " if kind == "err" else "") + text)[:60] or TITLE)
+        line = (("⚠ " if kind == "err" else "") + text)[:60]
+        root.title(line or TITLE)
+        if note is not None:                 # 제목 줄이 없으면 단추 아래에 한 줄이 잠깐 나온다
+            if line:
+                note.config(text=line, fg=RED if kind == "err" else DIM)
+                note.pack(fill="x")
+            else:
+                note.pack_forget()
         st["err"] = kind == "err"              # 안 됐으면 점이 빨갛게 된다
         paint()
         if back["t"]:
@@ -198,19 +303,49 @@ def main() -> int:
         w = pop["w"] = tk.Toplevel(root)
         w.title("팝업 메시지")
         w.attributes("-topmost", True)
-        t = tk.Text(w, width=46, height=7, undo=True, font=f_ui, padx=6, pady=6)
-        t.pack(padx=8, pady=(8, 4), fill="both", expand=True)
+        t = tk.Text(w, width=46, height=7, undo=True, font=f_ui, padx=px(6), pady=px(6))
+        t.pack(padx=px(8), pady=(px(8), px(4)), fill="both", expand=True)
         foot = ttk.Frame(w)
-        foot.pack(fill="x", padx=8, pady=(0, 8))
+        foot.pack(fill="x", padx=px(8), pady=(0, px(8)))
         ttk.Label(foot, text=("⌘" if MAC else "Ctrl+") + "Enter로 보내기", font=f_ui).pack(side="left")
 
-        def send(_=None):
+        ime = {"mark": False, "at": 0.0, "cmd": 0.0, "down": False, "busy": False}
+
+        def really():
+            ime["busy"] = False
+            if not w.winfo_exists():
+                return
             text = t.get("1.0", "end-1c")
             if not text.strip():
-                return "break"
+                return
             w.destroy()
             work(ask, "msg", {"text": text})
+
+        def send(_=None):
+            # 조합 중이던 마지막 글자가 들어올 틈을 준 뒤에 읽는다
+            ime["down"] = True
+            if not ime["busy"]:
+                ime["busy"] = True
+                if WIN:
+                    ime_finish()
+                w.after(80, really)
             return "break"
+
+        def newline():
+            if w.winfo_exists():
+                t.insert("insert", "\n")
+                t.see("insert")
+
+        def lost_return(cmd):
+            # mac이 버린 Enter를 대신 한다. Enter가 눌려 있는 것이 확인될 때만 한다
+            if not MAC:
+                return
+            down = return_down()
+            if down:
+                ime["down"] = True
+                t.after(1, send if cmd else newline)
+            elif down is None:                   # 알 수 없으면 Enter를 뗄 때 본다(ret_up)
+                ime["cmd" if cmd else "at"] = time.monotonic()
 
         # 모두 선택·복사·붙여넣기. Tk의 글 칸은 Windows에서 Ctrl+A가 "줄 맨 앞으로"이고,
         # 한글 입력 상태나 Caps Lock이 켜진 때에는 단축키를 알아듣지 못한다. 그래서 직접 받는다
@@ -219,10 +354,14 @@ def main() -> int:
         ACT = {"c": "<<Copy>>", "v": "<<Paste>>", "x": "<<Cut>>", "z": "<<Undo>>"}
 
         def keys(e):
+            if from_ime(e):                      # ⌘·Ctrl을 누른 채 확정된 글자. 글 칸이 버리므로 직접 넣는다
+                t.insert("insert", e.char)
+                lost_return(True)
+                return "break"
             k, plain = (e.keysym or "").lower(), True
             if not (len(k) == 1 and "a" <= k <= "z"):
                 plain = False
-                k = HAN.get(e.char or "") or (MACKEY.get((e.keycode >> 16) & 0xFF) if MAC and e.keycode > 0xFFFF else None)
+                k = HAN.get(e.char or "") or (MACKEY.get((e.keycode >> 24) & 0xFF) if MAC and e.keycode > 0xFFFFFF else None)
             if k == "a":
                 t.tag_add("sel", "1.0", "end-1c")
                 t.mark_set("insert", "end-1c")
@@ -231,6 +370,32 @@ def main() -> int:
                 t.event_generate(ACT[k])
                 return "break"
             return None
+
+        def typed(e):
+            if e.keysym in ("Return", "KP_Enter"):
+                ime["down"] = True
+            elif MAC and not ime["mark"] and from_ime(e):       # 조합이 끝나 확정된 글자(이 뒤에 글 칸이 넣는다)
+                lost_return(False)
+
+        def ret_up(e):
+            # Enter가 눌려 있는지 알 수 없었던 때의 대비. 누른 것은 못 보고 뗀 것만 봤으면 mac이 버린 것이다
+            seen, now = ime["down"], time.monotonic()
+            ime["down"] = False
+            if not MAC or seen:
+                return
+            if now - ime["cmd"] < 1.5:
+                send()
+            elif now - ime["at"] < 1.5:
+                newline()
+            ime["cmd"] = ime["at"] = 0.0
+
+        def mark(on):
+            ime["mark"] = on
+        t.bind("<<TkStartIMEMarkedText>>", lambda _e: mark(True), add="+")
+        t.bind("<<TkEndIMEMarkedText>>", lambda _e: mark(False), add="+")
+        t.bind("<KeyPress>", typed)
+        t.bind("<KeyRelease-Return>", ret_up)
+        t.bind("<KeyRelease-KP_Enter>", ret_up)
         t.bind("<Command-KeyPress>" if MAC else "<Control-KeyPress>", keys)
         ttk.Button(foot, text="보내기", command=send).pack(side="right")
         ttk.Button(foot, text="취소", command=w.destroy).pack(side="right", padx=4)
