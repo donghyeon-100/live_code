@@ -78,8 +78,12 @@ LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; 
 
 # 버전과 업데이트 내역. 새 버전을 낼 때 VERSION을 올리고 RELEASES 맨 위에 한 덩어리를 더한다.
 # 화면의 "업데이트 내역"과 GitHub 릴리즈 글(--release-notes)이 모두 이 목록에서 나온다
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 RELEASES = [
+    {"v": "1.6.0", "date": "2026-12-07", "title": "여기 보세요 알림을 얇게, 자동으로 숨기기", "items": [
+        "여기 보세요 알림이 얇아졌습니다",
+        "학생 화면의 보기 메뉴에서 알림이 10초나 30초 뒤에 사라지게 정할 수 있습니다. 줄 강조는 그대로 남습니다",
+    ]},
     {"v": "1.5.0", "date": "2026-12-06", "title": "업데이트 내역 보기", "items": [
         "화면 왼쪽 위의 버전 번호를 누르면 업데이트 내역이 나옵니다",
         "버전이 바뀐 뒤 처음 열면 강사 화면과 내 자료 보기의 버전 번호 옆에 점이 뜹니다",
@@ -1613,12 +1617,12 @@ summary.co-t{cursor:pointer}
 #defer span{flex:1;min-width:0}
 #defer button{height:26px;border-color:var(--warn);color:var(--warn);font-weight:600}
 /* "여기 보세요" 알림 */
-#ptoast{position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:6;display:none;align-items:center;gap:10px;max-width:calc(100% - 24px);background:var(--acc);color:#fff;border-radius:12px;padding:8px 8px 8px 16px;box-shadow:0 6px 24px #0009;font-size:15px;font-weight:600;cursor:pointer;animation:ptin .25s ease-out,ptpulse 1.1s .25s 3}
+#ptoast{position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:6;display:none;align-items:center;gap:8px;max-width:calc(100% - 24px);background:var(--acc);color:#fff;border-radius:9px;padding:3px 4px 3px 12px;box-shadow:0 4px 16px #0008;font-size:13px;font-weight:600;line-height:1.3;cursor:pointer;animation:ptin .25s ease-out,ptpulse 1.1s .25s 3}
 #pttext{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #ptoast button{border:0;flex-shrink:0}
-#ptgo{background:#fff;color:#1f2937;height:34px;padding:0 16px;font-weight:700;border-radius:8px}
+#ptgo{background:#fff;color:#1f2937;height:22px;padding:0 10px;font-size:12px;font-weight:700;border-radius:6px}
 #ptgo:hover{background:#fff;filter:brightness(.94)}
-#ptx{color:#fff;width:30px;height:30px;padding:0;font-size:15px}
+#ptx{color:#fff;width:22px;height:22px;padding:0;font-size:12px}
 #ptx:hover{background:#fff3}
 @keyframes ptin{from{opacity:0;transform:translate(-50%,-12px)}to{opacity:1;transform:translate(-50%,0)}}
 @keyframes ptpulse{0%,100%{box-shadow:0 6px 24px #0009,0 0 0 0 transparent}50%{box-shadow:0 6px 24px #0009,0 0 0 8px var(--accbg)}}
@@ -2160,12 +2164,14 @@ async function onFiles(d){
   renderNav();
 }
 // 강사가 가리키면 화면을 옮기지 않고 알림만 띄운다. 알림을 누르면 그 자리로 간다
+let ptT=null,ptSec=[0,10,30].includes(+store.get('ptsec','0'))?+store.get('ptsec','0'):0;
 function onPoint(){
   const p=S.point;
   applyPoint();
   if(!p||isAdmin||!started||priv||!(p.path in mt)){$('ptoast').style.display='none';return}
   $('pttext').textContent='강사가 가리키는 곳: '+p.path.split('/').pop()+' · '+p.n+(p.path.endsWith('.ipynb')?'번째 셀':'번째 줄');
   const t=$('ptoast');t.style.display='none';void t.offsetWidth;t.style.display='flex';     // 새로 가리킬 때마다 다시 눈에 띄게
+  clearTimeout(ptT);if(ptSec)ptT=setTimeout(()=>{t.style.display='none'},ptSec*1000);       // 보기 메뉴에서 정한 시간이 지나면 알림만 숨긴다(줄 강조는 남는다)
 }
 function goPoint(){
   const p=S.point;$('ptoast').style.display='none';
@@ -2215,11 +2221,13 @@ function viewMenu(){
   const ck=v=>`<span class="ck">${v?'✓':''}</span>`,light=document.documentElement.dataset.theme==='light';
   pop($('view'),`<div class="mi" data-a="wrap">${ck(wrap)}<span>긴 줄 줄바꿈</span></div>
 <div class="mi" data-a="chg">${ck(showChg)}<span>바뀐 곳 표시</span></div>
-<div class="mi" data-a="theme">${ck(light)}<span>밝은 화면</span></div>`,e=>{
+<div class="mi" data-a="theme">${ck(light)}<span>밝은 화면</span></div>`+(isAdmin||priv?'':`
+<div class="mi" data-a="pt" title="강사가 '여기 보세요'를 눌렀을 때 뜨는 알림">${ck(ptSec)}<span>여기 보세요 알림: ${ptSec?ptSec+'초 뒤 숨김':'계속 보임'}</span></div>`),e=>{
     const a=(e.target.closest('[data-a]')||{dataset:{}}).dataset.a;if(!a)return;
     if(a==='wrap')setWrap(!wrap);
     else if(a==='theme')setTheme(light?'dark':'light');
     else if(a==='chg'){showChg=!showChg;store.set('chg',showChg?'1':'0');if(doc)render()}
+    else if(a==='pt'){ptSec={0:10,10:30,30:0}[ptSec];store.set('ptsec',String(ptSec))}   // 누를 때마다 계속 → 10초 → 30초
     viewMenu();
   });
 }

@@ -100,6 +100,7 @@ function activate(context) {
         const rel = u.searchParams.get("path") || "";
         return reply(res, 200, { local: compare(rel, await get("/api/raw?path=" + q(rel), 15000)) });
       }
+      if (name.startsWith("host/")) return reply(res, 200, await barDo(name.slice(5), req));   // 막대 창과 단축키
       if (req.method !== "POST") return reply(res, 405, { message: "POST만 됩니다" });
       const m = await readBody(req);
       if (name === "save") {
@@ -301,10 +302,11 @@ function activate(context) {
     return out;
   }
   const pickKey = () => "hostDir:" + folderPath();
-  quit = () => { if (child && child.pid) kill(child.pid); };
+  quit = () => { barStop(); if (child && child.pid) kill(child.pid); };
   // 공유가 내가 끄지 않았는데 끝났다(서버 오류 등). 보고 있던 화면을 정리한다
   async function lost() {
     const was = host && local();
+    barStop();
     await forget();
     if (was && base === was) { base = ""; bump(); await context.globalState.update("server", ""); await panel({ text: "공유가 끝났습니다", kind: "err" }); }
   }
@@ -314,9 +316,64 @@ function activate(context) {
     if (host && !(await mine())) await lost();          // 꺼졌거나 다른 프로그램이 그 포트를 쓰고 있다
     if (!host) return post({ t: "host", on: false, folder: folderPath(), dirs: shareDirs(), pick: context.globalState.get(pickKey(), null), want: context.globalState.get("hostPort", 8000) });
     const [s, st, vw] = await Promise.all([hostGet("/api/status"), hostGet("/api/state"), hostGet("/api/viewers").catch(() => ({ viewers: [] }))]);
+    barStart();
     post({ t: "host", on: true, folder: host.root, port: host.port, join: s.join, viewers: s.viewers, paused: s.paused, files: s.files,
       names: (vw.viewers || []).map((v) => String(v.name || v.ip || "이름 없음")).slice(0, 100), point: st.point || null,
-      file: activeRel(), follow: !!context.globalState.get("follow", false) });
+      file: activeRel(), follow: !!context.globalState.get("follow", false), bar: !!bar, barOk: fs.existsSync(barFile()) });
+  }
+
+  // ── 강사: 막대 창 ────────────────────────────────────────────────────
+  // PlayLab은 확장에 단축키도, 옆 막대 밖의 화면도 주지 않는다. 그래서 늘 위에 떠 있는 작은 창(host_bar.pyw)을
+  // 따로 띄운다. 창과 단축키(host_bar.pyw --do …)는 다리의 /__lc/host/… 로 말을 걸고, 일은 여기서 한다.
+  let bar = null, barShut = false, barNote = null;
+  const barFile = () => path.join(context.extensionPath, "host_bar.pyw");
+  function barStart() {
+    if (bar || barShut || !host || !proxyPort || process.env.LIVE_CODE_EXT_BAR === "0" || !context.globalState.get("bar", true) || !fs.existsSync(barFile())) return;
+    try {
+      const [cmd, pre] = runner();
+      const p = spawn(cmd, [...pre, barFile()], { windowsHide: true, stdio: "ignore",
+        env: { ...process.env, LIVE_CODE_BAR_PORT: String(proxyPort), LIVE_CODE_BAR_KEY: KEY, PYTHONUTF8: "1" } });
+      bar = p;
+      p.on("error", () => { if (bar === p) { bar = null; barShut = true; } });
+      p.on("exit", () => { if (bar === p) { bar = null; barShut = true; } });   // 강사가 창을 닫았다. 다시 켤 때까지 띄우지 않는다
+    } catch (e) { barShut = true; }
+  }
+  function barStop() { const p = bar; bar = null; if (p && p.pid) kill(p.pid); }
+  const say = (text, kind) => { barNote = { text: String(text), kind, at: Date.now() }; };
+  // 웹 화면·옆 막대의 guessKind와 같은 규칙
+  function guessKind(t) {
+    t = String(t).trim();
+    if (/^https?:\/\/\S+$/i.test(t)) return "link";
+    if (/^#{1,6}\s|^```|^\s*[-*+]\s|^>\s|\[[^\]\n]+\]\([^)\n]+\)|^\|.*\|\s*$/m.test(t)) return "md";
+    return /\n|[{}();=]|^\s{2,}\S/.test(t) ? "code" : "text";
+  }
+  async function barDo(op, req) {
+    if (!instructor) throw new Error("강사용 확장에서만 됩니다");
+    const on = !!host && (await mine());
+    if (op === "state") {
+      if (!on) return { on: false };
+      const [s, st] = await Promise.all([hostGet("/api/status"), hostGet("/api/state")]);
+      return { on: true, paused: !!s.paused, viewers: s.viewers, point: st.point || null, file: activeRel(), follow: !!context.globalState.get("follow", false), note: barNote };
+    }
+    if (req.method !== "POST") throw new Error("POST만 됩니다");
+    if (!on) throw new Error("공유 중이 아닙니다. PlayLab에서 공유를 먼저 시작해 주세요");
+    const m = await readBody(req);
+    let message;
+    try {
+      if (op === "point") message = await sendPoint(m);
+      else if (op === "msg") message = await sendMsg({ ...m, kind: m.kind || guessKind(m.text || "") });
+      else if (op === "pause") {
+        const to = m.toggle ? !(await hostGet("/api/status")).paused : !!m.on;
+        await hostPost("/api/pause", { on: to });
+        message = to ? "일시정지했습니다" : "다시 보내는 중입니다";
+      } else if (op === "follow") {
+        await context.globalState.update("follow", !!m.on);
+        message = m.on ? "파일 따라가기를 켰습니다" : "파일 따라가기를 껐습니다";
+      } else throw new Error("없는 요청");
+    } catch (e) { say(e && e.message ? e.message : String(e), "err"); throw e; }
+    say(message, "ok");
+    hostStatus().catch(() => {});
+    return { message };
   }
 
   // ── 강사: 편집기에서 바로 쓰는 강사 기능 ──────────────────────────────
@@ -419,6 +476,7 @@ function activate(context) {
         if (up) {
           child = p; starting = false;
           await context.globalState.update("host", host);
+          barShut = false;
           return hostOpen(false);                           // 탭은 열지 않는다. 강사 기능은 옆 막대에 있고, 탭은 "강사 화면 탭"을 누를 때 연다
         }
         if (!gone) kill(p.pid);
@@ -431,6 +489,7 @@ function activate(context) {
   }
   async function hostStop() {
     const was = host && local(), p = child;
+    barStop();
     child = null;                                           // 내가 끄는 것이므로 "공유가 끝났습니다"로 알리지 않는다
     if (host && (await mine())) kill(host.pid); else if (p && p.pid) kill(p.pid);
     await forget();
@@ -470,6 +529,11 @@ function activate(context) {
           else if (m.t === "hostPoint") done = await sendPoint(m);
           else if (m.t === "hostMsg") done = await sendMsg(m);
           else if (m.t === "hostFollow") await context.globalState.update("follow", !!m.on);
+          else if (m.t === "hostBar") {                       // 막대 창 켜고 끄기
+            await context.globalState.update("bar", !!m.on);
+            barShut = false;
+            if (m.on) barStart(); else barStop();
+          }
           else if (m.t === "hostFile") {                      // 열린 파일 내용을 팝업 칸에 넣는다
             const f = activePath();
             if (!f) throw new Error("편집기에서 파일을 먼저 여세요");

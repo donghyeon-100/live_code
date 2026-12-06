@@ -35,6 +35,8 @@ def build(meta: dict, files: list, instructor: bool) -> None:
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("extension/package.json", json.dumps(pkg, ensure_ascii=False, indent=2) + "\n")
         for p in files:
+            if p.name == "host_bar.pyw" and not instructor:     # 막대 창은 강사용에만
+                continue
             z.write(p, "extension/" + p.relative_to(HERE).as_posix())
         if instructor:
             # 서버는 저장소의 것을 그대로 넣는다. 서버를 고치면 다시 묶어야 한다

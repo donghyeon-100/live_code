@@ -60,6 +60,7 @@ label.chk{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;
     <div class="r"><span id="hpt"></span><button id="hclear" style="display:none">지우기</button></div>
     <div class="mut" style="margin-top:4px">보여 줄 부분을 드래그해 복사(⌘C)한 뒤 단추를 누르세요. 저장된 내용에서 찾습니다.</div>
     <label class="chk"><input type="checkbox" id="hfollow">편집기에서 파일을 옮기면 학생에게 알리기</label>
+    <label class="chk" id="hbarL"><input type="checkbox" id="hbar">작은 막대 창 띄우기 (늘 위에 뜸, 이 옆 막대는 닫아도 됨)</label>
 
     <h2>팝업 메시지</h2>
     <textarea id="mtext" placeholder="링크, 코드, 마크다운, 글" spellcheck="false"></textarea>
@@ -124,6 +125,7 @@ function paintHost(m){
     $('hpt').textContent=m.point?`보내는 중: ${m.point.path} ${m.point.n}${/\.ipynb$/i.test(m.point.path)?'번째 셀':'줄'}`:'';
     $('hclear').style.display=m.point?'':'none';
     $('hfollow').checked=!!m.follow;
+    $('hbarL').style.display=m.barOk?'':'none';$('hbar').checked=!!m.bar;
     hPoll=setInterval(()=>send({t:'host'}),3000);return}
   const top=(m.folder||'').split(/[\\/]/).pop(),dirs=m.dirs||[],sel=$('hdir'),was=sel.dataset.f===m.folder?sel.value:null;
   const want=was!==null?was:m.pick!==null&&m.pick!==undefined&&(m.pick===''||dirs.includes(m.pick))?m.pick:(dirs.find(d=>!d.includes('/')&&/shared|공유/i.test(d))??(dirs.length?'-':''));
@@ -145,6 +147,7 @@ $('hlineGo').onclick=()=>{const n=Math.floor(+$('hline').value);if(!(n>0)){note(
 $('hline').onkeydown=e=>{if(e.key==='Enter')$('hlineGo').click()};
 $('hclear').onclick=()=>send({t:'hostPoint',clear:true});
 $('hfollow').onchange=()=>send({t:'hostFollow',on:$('hfollow').checked});
+$('hbar').onchange=()=>send({t:'hostBar',on:$('hbar').checked});
 // 종류를 고르지 않으면 내용을 보고 정한다(웹 화면의 guessKind와 같은 규칙)
 function guessKind(t){t=t.trim();if(/^https?:\/\/\S+$/i.test(t))return 'link';
   if(/^#{1,6}\s|^```|^\s*[-*+]\s|^>\s|\[[^\]\n]+\]\([^)\n]+\)|^\|.*\|\s*$/m.test(t))return 'md';

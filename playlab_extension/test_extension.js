@@ -5,6 +5,7 @@ const Module = require("node:module"), path = require("node:path"), fs = require
 const { spawn } = require("node:child_process"), http = require("node:http"), net = require("node:net");
 
 const here = __dirname, tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-ext-"));
+process.env.LIVE_CODE_EXT_BAR = "0";   // 시험 중에는 막대 창을 띄우지 않는다. 막대가 쓰는 주소만 본다
 const share = path.join(tmp, "share"), ws = path.join(tmp, "student"), data = path.join(tmp, "data");
 fs.mkdirSync(path.join(share, "src"), { recursive: true }); fs.mkdirSync(ws); fs.mkdirSync(data);
 fs.writeFileSync(path.join(share, "src", "app.py"), "a = 1\nb = 2\n");
@@ -58,6 +59,7 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     const st0 = await next("state", () => handler({ t: "ready" })); ok(st0.folder === ws && st0.instructor === false && st0.base === "", "처음: 연결 안 됨, 실습 폴더 전달, 학생용");
     ok((await until(() => last("host"), "host")).none === true, "학생용에는 공유 켜고 끄기가 없음");
     await handler({ t: "hostStart", port: 1, dir: "" }); await handler({ t: "hostPoint", n: 1 }); await handler({ t: "hostMsg", kind: "text", text: "x" }); await sleep(300); ok(!state.host && !count("done") && !count("error"), "학생용은 공유 시작과 강사 기능을 받지 않음");
+    const b0 = await lc("host/state"); ok(b0.status === 400 && /강사용/.test(b0.j.message), "학생용은 막대 창의 요청을 받지 않음");
     const tf = api.tabFile(); await until(() => fs.existsSync(tf), "탭 파일");
     const tabHtml = fs.readFileSync(tf, "utf8");
     ok(tf.startsWith(path.join(tmp, "store")) && tabHtml.includes(`http://127.0.0.1:${px}`) && !tabHtml.includes("__PORT__") && !tabHtml.includes(key), "탭 파일: 실습 폴더 밖에 두고, 다리 주소만 들어 있음(열쇠 없음)");
@@ -189,6 +191,27 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     e1 = await next("error", () => handler({ t: "hostMsg", kind: "link", text: "주소 아님" })); ok(e1.for === "hostMsg" && /링크/.test(e1.message), "강사: 서버가 거절하면 그 문구를 보여 줌: " + e1.message);
     active = path.join(ws, "02_shared", "day1", "a.py");
     ok((await next("hostFile", () => handler({ t: "hostFile" }))).text.startsWith("import os"), "강사: 열린 파일 내용을 팝업 칸에 넣음");
+    // 막대 창과 단축키가 쓰는 주소
+    ok((await lc("host/state", null, "x")).status === 403, "막대: 열쇠 없이는 받지 않음");
+    let bs = (await lc("host/state")).j; ok(bs.on === true && bs.paused === false && bs.file === "day1/a.py" && bs.follow === false, "막대: 지금 상태를 줌");
+    clip.push("def f(x):"); let br = await lc("host/point", {}); ok(br.status === 200 && /3줄/.test(br.j.message) && (await stNow()).point.n === 3, "막대: 복사한 부분으로 여기 보세요 (" + br.j.message + ")");
+    bs = (await lc("host/state")).j; ok(bs.note && bs.note.kind === "ok" && /3줄/.test(bs.note.text) && bs.point.n === 3, "막대: 방금 한 일이 상태에 남음");
+    clip.push("없는 글"); br = await lc("host/point", {}); ok(br.status === 400 && /찾지 못했습니다/.test(br.j.message) && (await lc("host/state")).j.note.kind === "err", "막대: 못 찾으면 이유를 알림");
+    br = await lc("host/pause", { toggle: true }); ok(/일시정지/.test(br.j.message) && (await status(hp)).paused === true, "막대: 일시정지 켬");
+    br = await lc("host/pause", { toggle: true }); ok((await status(hp)).paused === false, "막대: 한 번 더 누르면 재개");
+    await lc("host/msg", { text: "https://example.com/a" }); await lc("host/msg", { text: "# 제목\n- 하나" });
+    const bm = (await tab("/api/msgs")).j.msgs.map((x) => x.kind); ok(bm.includes("link") && bm.includes("md"), "막대: 팝업 종류를 내용을 보고 고름 (" + bm.join(",") + ")");
+    await lc("host/follow", { on: true }); ok(state.follow === true && (await lc("host/state")).j.follow === true, "막대: 따라가기 켬"); await lc("host/follow", { on: false });
+    ok((await lc("host/point", { clear: true })).status === 200 && (await stNow()).point === null, "막대: 여기 보세요 지우기");
+    // 단축키용: host_bar.pyw --do … 는 막대가 적어 둔 주소로 한 가지 일을 시킨다
+    const bdir = path.join(tmp, "bar"); fs.mkdirSync(bdir); fs.writeFileSync(path.join(bdir, "bar.json"), JSON.stringify({ port: px, key }));
+    // 다리가 이 프로세스 안에 있으므로 기다리는 동안 멈추면 안 된다(spawnSync를 쓰면 다리가 답하지 못한다)
+    const barDo = (what) => new Promise((res) => { const c = spawn("uv", ["run", "--no-project", path.join(here, "host_bar.pyw"), "--do", what], { env: { ...process.env, LIVE_CODE_BAR_DIR: bdir, PYTHONUTF8: "1" }, stdio: ["ignore", "pipe", "ignore"] });
+      let out = ""; c.stdout.setEncoding("utf8"); c.stdout.on("data", (d) => (out += d)); c.on("close", (code) => res({ status: code, stdout: out })); });
+    clip.push("print(f(1))"); let bx = await barDo("point"); ok(bx.status === 0 && /7줄/.test(bx.stdout) && (await stNow()).point.n === 7, "단축키: --do point (" + bx.stdout.trim() + ")");
+    bx = await barDo("clear"); ok(bx.status === 0 && (await stNow()).point === null, "단축키: --do clear");
+    clip.push("없는 글"); bx = await barDo("point"); ok(bx.status === 1 && /찾지 못했습니다/.test(bx.stdout), "단축키: 안 되면 이유를 찍고 1로 끝남");
+    fs.rmSync(path.join(bdir, "bar.json")); bx = await barDo("pause"); ok(bx.status === 1 && /막대가 떠 있지/.test(bx.stdout) && (await status(hp)).paused === false, "단축키: 막대가 없으면 아무것도 하지 않음");
     e1 = await next("error", () => handler({ t: "connect", url: `127.0.0.1:${port}` })); ok(/학생용/.test(e1.message) && state.server === "http://127.0.0.1:" + hp, "강사용은 남의 공유에 연결하지 않음(학생용이 따로 있다)");
     const pid = state.host.pid;
     await handler({ t: "hostStart", port: hp, dir: "02_shared" }); ok(state.host.pid === pid, "강사: 공유 중에는 또 시작하지 않음");
@@ -206,6 +229,7 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     await handler({ t: "hostStop" }); await until(() => state.host === null, "중지 2");
     const nd = count("done"); await handler({ t: "hostPoint", n: 1 }); await handler({ t: "hostMsg", kind: "text", text: "x" }); await sleep(300);
     ok(count("done") === nd && state.server === "", "강사: 공유가 꺼져 있으면 강사 기능을 보내지 않음");
+    ok((await lc("host/state")).j.on === false && (await lc("host/point", { n: 1 })).status === 400, "막대: 공유가 꺼져 있으면 꺼졌다고 알리고 보내지 않음");
   } catch (e) { console.log("ERROR " + (e.stack || e.message) + "\n마지막 오류: " + JSON.stringify(last("error") || null)); failed++; }
   finally { for (const x of ctx.subscriptions) x.dispose(); if (ext) ext.deactivate(); srv.kill(); await sleep(300); fs.rmSync(tmp, { recursive: true, force: true }); }
   console.log(failed ? `실패 ${failed}개 (통과 ${passed}개)` : `모두 통과 (${passed}개)`); process.exit(failed ? 1 : 0);
