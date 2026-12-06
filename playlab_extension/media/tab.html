@@ -1,0 +1,24 @@
+<!-- Live Code 화면입니다. 이 탭의 오른쪽 위에 있는 지구본 단추(브라우저로 미리보기)를 누르세요.
+     한 번 열어 두면 다음부터는 그 탭에 바로 뜹니다. 이 파일은 확장이 만든 것이라 고치지 않아도 됩니다. -->
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><title>Live Code</title>
+<style>
+html,body{margin:0;height:100%;background:#0d1117;color:#9aa4b2;font:14px/1.6 -apple-system,"Segoe UI","Malgun Gothic",sans-serif}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0;display:none}
+#off{display:flex;height:100%;align-items:center;justify-content:center;text-align:center;padding:20px}
+</style></head><body>
+<div id="off">Live Code 확장을 기다리는 중…<br>PlayLab 옆 막대에서 Live Code를 열어 주세요.</div>
+<iframe id="f" allow="clipboard-read; clipboard-write"></iframe>
+<script>
+// 확장이 이 PC에 연 주소. 확장이 떠 있을 때만 답한다
+const at = "http://127.0.0.1:__PORT__", f = document.getElementById("f"), off = document.getElementById("off");
+let up = false;
+async function look() {
+  let ok = false;
+  try { await fetch(at + "/__lc/ping", { mode: "no-cors", cache: "no-store" }); ok = true; } catch (e) { /* 확장이 꺼져 있다 */ }
+  if (ok && !up) { f.src = at + "/"; f.style.display = "block"; off.style.display = "none"; }
+  if (!ok && up) { f.style.display = "none"; f.removeAttribute("src"); off.style.display = "flex"; }
+  up = ok;
+}
+look(); setInterval(look, 2500);
+</script></body></html>

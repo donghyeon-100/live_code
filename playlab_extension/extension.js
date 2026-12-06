@@ -1,7 +1,8 @@
-// Live Code 확장. PlayLab의 옆 막대에 Live Code 웹 화면을 그대로 띄운다.
-//  - 웹 화면은 서버가 주는 것(GET /)을 받아서 쓴다. 그래서 웹에 있는 기능이 모두 그대로 있고, 서버가 바뀌면 같이 바뀐다.
-//  - PlayLab의 웹뷰는 바깥 주소로 나가지 못한다(CSP). 화면의 fetch·EventSource·그림·라이브러리 요청을
-//    media/page_shim.js가 가로채 여기(Node)로 넘기고, 여기서 서버에 대신 묻는다.
+// Live Code 확장. 화면은 PlayLab 편집기 자리의 탭에 띄우고, 옆 막대에는 주소 넣기와 공유 켜고 끄기만 둔다.
+//  - PlayLab은 확장이 편집기 자리에 화면을 띄우는 길을 주지 않는다. 대신 html 파일의 "브라우저로 미리보기" 탭을 쓴다.
+//    확장이 작은 html 파일(media/tab.html로 만든 것)을 열어 주고, 사용자가 지구본 단추를 누르면 그 탭에 화면이 뜬다.
+//  - 그 탭은 이 PC의 127.0.0.1에 뜬 "다리"(아래 proxy)를 본다. 다리는 접속한 Live Code 서버의 웹 화면을 그대로 전하고,
+//    맨 아래에 받기 막대(media/tab_bar.html)만 끼워 넣는다. 그래서 웹에 있는 기능이 모두 그대로 있다.
 //  - 덧붙인 것: 보고 있는 파일을 내 실습 폴더에 받기(백업 뒤 덮어쓰기), 강사용이면 PlayLab 안에서 공유 켜고 끄기.
 const vscode = require("vscode");
 const http = require("node:http");
@@ -18,13 +19,18 @@ const WIN = process.platform === "win32";
 let quit = () => {};         // 확장이 내려갈 때 내가 띄운 서버를 끈다
 
 function activate(context) {
-  let view = null, base = context.globalState.get("server", ""), mode = "shell", shellNote = null;
-  const streams = new Map();
+  let view = null, base = context.globalState.get("server", ""), note = null, rev = 1;
   const media = (f) => fs.readFileSync(path.join(context.extensionPath, "media", f), "utf8");
   const post = (m) => view && view.webview.postMessage(m);
   // 강사용 설치 파일에만 공유 켜고 끄기가 있다(package.json의 liveCode.instructor, 묶을 때 정한다)
-  let instructor = process.env.LIVE_CODE_EXT_ROLE === "instructor";
-  try { instructor = instructor || !!JSON.parse(fs.readFileSync(path.join(context.extensionPath, "package.json"), "utf8")).liveCode.instructor; } catch (e) { /* 학생용 */ }
+  // 강사용과 학생용은 따로 설치하는 다른 확장이다. 같이 깔려도 부딪치지 않게 화면 이름과 다리 번호가 다르다
+  let instructor = false, viewId = "liveCode.view";
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(context.extensionPath, "package.json"), "utf8"));
+    instructor = !!(pkg.liveCode && pkg.liveCode.instructor);
+    viewId = Object.values(pkg.contributes.views)[0][0].id;
+  } catch (e) { /* 그대로 */ }
+  if (process.env.LIVE_CODE_EXT_ROLE) instructor = process.env.LIVE_CODE_EXT_ROLE === "instructor";   // 시험·미리보기
 
   // ── 서버에 요청 ─────────────────────────────────────────────────────
   function call(route, { method = "GET", headers = {}, body = null, timeout = 8000 } = {}) {
@@ -49,104 +55,143 @@ function activate(context) {
   }
   const json = async (route) => JSON.parse((await get(route)).toString("utf8"));
   const q = encodeURIComponent;
-  const ours = (u) => typeof u === "string" && u.startsWith("/") && !u.startsWith("//");
+  const fill = (s, cfg) => s.replace("__LC_CFG__", () => JSON.stringify(cfg).replace(/</g, "\\u003c"));
 
-  // 화면이 보낸 요청을 서버에 대신 보낸다. 서버 안의 경로만, 정해 둔 머리말만 넘긴다
-  async function relay(m) {
-    if (!ours(m.url)) return { status: 0 };
-    const headers = {};
-    for (const k of ["X-Admin", "Content-Type"]) {
-      const v = m.headers && (m.headers[k] ?? m.headers[k.toLowerCase()]);
-      if (typeof v === "string") headers[k] = v;
-    }
-    const method = ["GET", "POST"].includes(m.method) ? m.method : "GET";
-    const r = await call(m.url, { method, headers, body: method === "POST" ? m.body : null, timeout: 20000 });
-    let body = r.body;
-    if (r.status === 200 && /^text\/css/.test(r.type)) body = Buffer.from(await fonts(body.toString("utf8"), m.url));
-    return { status: r.status, type: r.type, b64: body.toString("base64") };
+  // ── 다리: 편집기 탭이 보는 이 PC의 주소 ────────────────────────────────
+  // 탭(미리보기)은 확장과 직접 말을 주고받지 못한다. 그래서 127.0.0.1에만 여는 작은 서버를 두고,
+  //  · 그 밖의 모든 요청은 접속한 Live Code 서버로 그대로 넘기고(웹 화면, /api, /events, /lib)
+  //  · /__lc/... 는 확장이 직접 답한다(받기, 주소 복사, 공유 중지). 화면에 심어 둔 열쇠(KEY)가 있어야 한다.
+  // 열쇠는 다른 웹 페이지가 이 주소로 받기를 시키지 못하게 하려는 것이다(화면 글은 다른 출처에서 읽지 못한다).
+  const KEY = crypto.randomBytes(16).toString("hex");
+  let proxyPort = 0;
+  const isMine = () => !!host && base === local();
+  // 연결이 바뀌면 번호를 올린다. 열린 탭이 이 번호를 보고 스스로 다시 읽는다
+  const bump = () => { rev++; };
+  function reply(res, status, body, type = "application/json; charset=utf-8") {
+    const data = Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
+    res.writeHead(status, { "Content-Type": type, "Content-Length": data.length, "Cache-Control": "no-store" });
+    res.end(data);
   }
-  // 글꼴은 웹뷰가 바깥에서 받지 못한다. CSS 안의 woff2를 data 주소로 바꿔 넣는다(수식 KaTeX)
-  async function fonts(css, route) {
-    const dir = route.replace(/[^/]*$/, ""), names = [...new Set([...css.matchAll(/url\(([\w./-]+\.woff2)\)/g)].map((x) => x[1]))];
-    const got = await Promise.all(names.map((n) => call(dir + n, { timeout: 15000 }).then((r) => (r.status === 200 ? r.body.toString("base64") : null), () => null)));
-    names.forEach((n, i) => { if (got[i]) css = css.split(`url(${n})`).join(`url(data:font/woff2;base64,${got[i]})`); });
-    return css;
-  }
-
-  // 실시간 알림(SSE). 끊기면 3초 뒤 다시 붙는다(브라우저의 EventSource가 하던 일)
-  function sseOpen(id, url) {
-    if (!ours(url)) return;
-    const s = { req: null, timer: null };
-    streams.set(id, s);
-    const fail = () => { if (streams.get(id) !== s) return; post({ t: "sseErr", id }); clearTimeout(s.timer); s.timer = setTimeout(run, 3000); };
-    const run = () => {
-      if (streams.get(id) !== s) return;
-      let u;
-      try { u = new URL(url, base); } catch (e) { return; }
-      const req = (u.protocol === "https:" ? https : http).get(u, (res) => {
-        if (res.statusCode !== 200) { res.resume(); return fail(); }
-        post({ t: "sseOpen", id });
-        let buf = "";
-        res.setEncoding("utf8");
-        res.on("data", (c) => {
-          buf += c;
-          let i;
-          while ((i = buf.indexOf("\n\n")) >= 0) {
-            const data = buf.slice(0, i).split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, "")).join("\n");
-            buf = buf.slice(i + 2);
-            if (data && streams.get(id) === s) post({ t: "sseMsg", id, data });
-          }
-        });
-        res.on("end", fail);
-      });
-      req.on("error", fail);
-      s.req = req;
-    };
-    run();
-  }
-  function sseClose(id) {
-    const s = streams.get(id);
-    if (!s) return;
-    streams.delete(id); clearTimeout(s.timer);
-    if (s.req) { s.req.removeAllListeners("error"); s.req.on("error", () => {}); s.req.destroy(); }
-  }
-  const stop = () => { for (const id of [...streams.keys()]) sseClose(id); };
-
-  // ── 화면 만들기 ─────────────────────────────────────────────────────
-  const inline = (s) => s.replace(/<\/(script|style)/gi, "<\\/$1");
-  // 서버의 웹 화면을 웹뷰에서 돌 수 있게 손본다
-  async function pageHtml() {
-    let html = (await get("/")).toString("utf8");
-    // 1) 주소(location)는 웹뷰의 것이 아니라 서버의 것으로 보이게 한다(QR 주소, 강사용 주소, 새로고침)
-    html = html.replace(/(?<![\w.$])location\./g, "__lcLoc.");
-    // 2) 처음부터 들어 있는 라이브러리는 받아서 안에 넣는다. 나중에 부르는 것은 page_shim.js가 맡는다
-    const tags = [...html.matchAll(/<link\b[^>]*?href="(\/lib\/[^"]+)"[^>]*>|<script\b[^>]*?src="(\/lib\/[^"]+)"[^>]*><\/script>/g)];
-    const got = await Promise.all(tags.map((t) => relay({ url: t[1] || t[2] }).then((r) => (r.status === 200 ? Buffer.from(r.b64, "base64").toString("utf8") : ""), () => "")));
-    tags.forEach((t, i) => {
-      const id = (/\bid="([^"]+)"/.exec(t[0]) || [])[1], idAttr = id ? ` id="${id}"` : "";
-      const off = t[1] && /\sdisabled\b/.test(t[0]) ? "<script>document.currentScript.previousElementSibling.disabled=true</script>" : "";
-      html = html.replace(t[0], () => (t[1] ? `<style${idAttr}>${inline(got[i])}</style>${off}` : `<script${idAttr}>${inline(got[i])}</script>`));
-    });
-    // 3) 통신을 가로채는 코드는 맨 앞에, 받기·끊기 막대는 맨 뒤에 넣는다
-    const mine = !!host && base === local();
-    const cfg = { base, mine, admin: mine ? host.token : "", folder: !!folderPath(), store: context.globalState.get("store", {}) };
-    const u = new URL(base);
-    Object.assign(cfg, { hostname: u.hostname, host: u.host, protocol: u.protocol });
-    const shim = `<script>${inline(media("page_shim.js").replace("__LC_CFG__", () => JSON.stringify(cfg).replace(/</g, "\\u003c")))}</script>`;
+  const readBody = (req) => new Promise((resolve, reject) => {
+    const chunks = []; let n = 0;
+    req.on("data", (c) => { n += c.length; if (n > 1_000_000) reject(new Error("너무 큽니다")); else chunks.push(c); });
+    req.on("end", () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}); } catch (e) { reject(new Error("잘못된 요청")); } });
+    req.on("error", reject);
+  });
+  // 연결 전이거나 서버가 답하지 않을 때 탭에 보이는 화면. 연결되면 스스로 다시 읽는다
+  const idle = (text) => fill(media("tab_idle.html"), { key: KEY, rev, text });
+  // 서버의 웹 화면에 받기 막대를 끼운다. 내 공유면 강사용 주소로 들어온 것처럼 만든다(토큰은 파일에 적지 않는다)
+  function dress(html) {
     if (!html.includes("<head>") || !html.includes("</body>")) throw new Error("Live Code 서버가 아닙니다");
-    return html.replace("<head>", () => "<head>" + shim).replace("</body>", () => media("page_bar.html") + "</body>");
+    const mine = isMine();
+    const cfg = { key: KEY, rev, base, host: new URL(base).host, mine, instructor, folder: !!folderPath() };
+    const first = mine ? `<script>try{history.replaceState(null,"","#admin=${host.token}")}catch(e){}</script>` : "";
+    return html.replace("<head>", () => "<head>" + first).replace("</body>", () => fill(media("tab_bar.html"), cfg) + "</body>");
   }
-  // 연결돼 있으면 웹 화면, 아니면 주소를 넣는 화면
-  async function show(note) {
-    if (!view) return;
-    stop();
-    if (note !== undefined) shellNote = note;
-    if (base) {
-      try { const html = await pageHtml(); mode = "page"; view.webview.html = html; return; }
-      catch (e) { shellNote = { text: e && e.message ? e.message : String(e), kind: "err" }; }
+  async function bridge(req, res, u) {
+    if (u.pathname === "/__lc/ping") {                       // 탭 파일이 다리가 떠 있는지 볼 때 쓴다. 내용이 없다
+      res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" }); return res.end();
     }
-    mode = "shell";
-    view.webview.html = media("shell.html") + "<!-- " + Date.now() + " -->";   // 같은 글이면 다시 그리지 않으므로 매번 다르게
+    if (req.headers["x-lc-key"] !== KEY) return reply(res, 403, { message: "열쇠가 없습니다" });
+    const name = u.pathname.slice(6);
+    try {
+      if (name === "info") return reply(res, 200, { rev, on: !!base });
+      if (name === "local") {
+        const rel = u.searchParams.get("path") || "";
+        return reply(res, 200, { local: compare(rel, await get("/api/raw?path=" + q(rel), 15000)) });
+      }
+      if (req.method !== "POST") return reply(res, 405, { message: "POST만 됩니다" });
+      const m = await readBody(req);
+      if (name === "save") {
+        const r = await save(String(m.path || ""));
+        if (m.show) await vscode.window.showTextDocument(vscode.Uri.file(r.p));
+        return reply(res, 200, { was: r.was, backup: r.backup || "" });
+      }
+      if (name === "saveAll") return reply(res, 200, await saveAll());
+      if (name === "copy") { await vscode.env.clipboard.writeText(String(m.text || "")); return reply(res, 200, {}); }
+      if (name === "bye") { reply(res, 200, {}); return disconnect(); }
+      if (name === "stop") {                                 // 공유 중지는 강사용에서, 내 공유를 보고 있을 때만
+        if (!instructor || !isMine()) return reply(res, 403, { message: "내 공유가 아닙니다" });
+        reply(res, 200, {}); return hostStop();
+      }
+      return reply(res, 404, { message: "없는 요청" });
+    } catch (e) {
+      if (!res.headersSent) reply(res, 400, { message: e && e.message ? e.message : String(e) });
+    }
+  }
+  function relay(req, res, u) {
+    const page = req.method === "GET" && u.pathname === "/";
+    if (!base) return page ? reply(res, 200, idle(""), "text/html; charset=utf-8") : reply(res, 503, { message: "연결되지 않았습니다" });
+    let to;
+    try { to = new URL(u.pathname + u.search, base); } catch (e) { return reply(res, 502, { message: "주소가 올바르지 않습니다" }); }
+    const headers = { ...req.headers, host: to.host, "accept-encoding": "identity" };
+    delete headers.connection; delete headers["x-lc-key"]; delete headers.origin; delete headers.referer;
+    const fail = (e) => {
+      if (res.headersSent) return res.destroy();
+      if (page) reply(res, 200, idle(`서버(${new URL(base).host})가 답하지 않습니다. 다시 붙는 중…`), "text/html; charset=utf-8");
+      else reply(res, 502, { message: e.message });
+    };
+    const up = (to.protocol === "https:" ? https : http).request(to, { method: req.method, headers }, (r) => {
+      if (page && r.statusCode === 200) {                    // 웹 화면만 받아서 막대를 끼운다
+        const chunks = [];
+        r.on("data", (c) => chunks.push(c));
+        r.on("end", () => { try { reply(res, 200, dress(Buffer.concat(chunks).toString("utf8")), "text/html; charset=utf-8"); } catch (e) { reply(res, 200, idle(e.message), "text/html; charset=utf-8"); } });
+        return r.on("error", fail);
+      }
+      res.writeHead(r.statusCode, r.headers);                // 나머지는 그대로 흘려보낸다(/events 같은 긴 응답도)
+      r.pipe(res);
+      r.on("error", () => res.destroy());
+    });
+    up.on("error", fail);
+    res.on("close", () => up.destroy());
+    req.pipe(up);
+  }
+  const proxy = http.createServer((req, res) => {
+    // 이름을 속여 들어오는 요청(DNS 리바인딩)은 받지 않는다
+    if (!/^(127\.0\.0\.1|localhost):\d+$/.test(String(req.headers.host || ""))) { res.writeHead(403); return res.end(); }
+    let u;
+    try { u = new URL(req.url, "http://127.0.0.1"); } catch (e) { res.writeHead(400); return res.end(); }
+    if (u.pathname.startsWith("/__lc/")) bridge(req, res, u); else relay(req, res, u);
+  });
+  // 번호가 같아야 화면의 저장값(글자 크기, 이름, 읽은 메시지)이 남는다. 쓰는 중이면 다음 번호로 넘어간다
+  const proxyUp = new Promise((resolve) => {
+    const first = +process.env.LIVE_CODE_EXT_PORT || (instructor ? 8771 : 8791);
+    let n = 0;
+    const tryNext = () => proxy.listen(n < 9 ? first + n : 0, "127.0.0.1");
+    proxy.on("error", (e) => { if (proxyPort || e.code !== "EADDRINUSE" || n >= 9) return; n++; tryNext(); });
+    proxy.on("listening", () => { proxyPort = proxy.address().port; resolve(proxyPort); });
+    tryNext();
+  });
+
+  // ── 편집기 탭 ───────────────────────────────────────────────────────
+  // 탭으로 여는 html 파일. 실습 폴더를 건드리지 않게 확장의 저장 자리에 둔다. 다리의 주소만 들어 있다
+  const tabDir = () => (context.globalStorageUri && context.globalStorageUri.fsPath) || path.join(os.tmpdir(), "live_code_playlab");
+  const tabFile = () => path.join(tabDir(), "live_code.html");
+  async function writeTab() {
+    const html = media("tab.html").split("__PORT__").join(String(await proxyUp));
+    fs.mkdirSync(tabDir(), { recursive: true });
+    let old = null;
+    try { old = fs.readFileSync(tabFile(), "utf8"); } catch (e) { /* 처음 */ }
+    if (old !== html) fs.writeFileSync(tabFile(), html);      // 같으면 다시 쓰지 않는다(쓰면 열린 탭이 새로 고쳐진다)
+  }
+  // 파일을 편집기에 연다. 화면으로 바꾸는 단추(브라우저로 미리보기)는 사용자가 누른다
+  async function openTab() {
+    await writeTab();
+    await vscode.window.showTextDocument(vscode.Uri.file(tabFile()));
+  }
+  // 옆 막대에 지금 상태를 알린다
+  async function panel(n) {
+    if (n !== undefined) note = n;
+    if (!view) return;
+    post({ t: "state", instructor, folder: folderPath(), last: context.globalState.get("lastServer", ""), base, mine: isMine(),
+      host: base ? new URL(base).host : "", note });
+    note = null;
+    await hostStatus();
+  }
+  async function disconnect() {
+    base = ""; bump();
+    await context.globalState.update("server", "");
+    await panel(null);
   }
 
   // ── 내 실습 폴더에 받기 ──────────────────────────────────────────────
@@ -173,7 +218,7 @@ function activate(context) {
   }
   // 내용이 다른 파일이 이미 있으면 .live_code_backup에 옮겨 두고 덮어쓴다
   async function save(rel, when) {
-    if (host && base === local()) throw new Error("내가 공유하는 폴더입니다. 받을 필요가 없습니다");
+    if (isMine()) throw new Error("내가 공유하는 폴더입니다. 받을 필요가 없습니다");
     const { root, p } = target(rel);
     const data = await get("/api/raw?path=" + q(rel), 15000);
     let backup = null, was = "none";
@@ -188,6 +233,14 @@ function activate(context) {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, data);
     return { p, was, backup: backup && path.relative(root, backup).split(path.sep).join("/") };
+  }
+
+  async function saveAll() {
+    if (isMine()) throw new Error("내가 공유하는 폴더입니다. 받을 필요가 없습니다");
+    const when = stamp(), n = { none: 0, diff: 0, same: 0, fail: 0 };
+    const files = (await json("/api/state")).files.map((f) => f[0]);
+    for (const f of files) { try { n[(await save(f, when)).was]++; } catch (e) { n.fail++; } }
+    return { n, total: files.length, backup: n.diff ? BACKUP + "/" + when : "" };
   }
 
   // ── 강사: 고른 폴더를 이 PC에서 공유한다 ───────────────────────────────
@@ -218,6 +271,17 @@ function activate(context) {
       req.on("timeout", () => req.destroy(new Error("timeout"))); req.on("error", reject);
     });
   }
+  function hostPost(route, body) {
+    return new Promise((resolve, reject) => {
+      const data = Buffer.from(JSON.stringify(body || {}));
+      const req = http.request(local() + route, { method: "POST", timeout: 4000, headers: { "X-Admin": host.token, "Content-Type": "application/json", "Content-Length": data.length } }, (res) => {
+        let b = ""; res.setEncoding("utf8"); res.on("data", (c) => (b += c));
+        res.on("end", () => { if (res.statusCode !== 200) return reject(new Error("서버 응답 " + res.statusCode)); try { resolve(JSON.parse(b)); } catch (e) { reject(e); } });
+      });
+      req.on("timeout", () => req.destroy(new Error("서버가 응답하지 않습니다"))); req.on("error", reject);
+      req.end(data);
+    });
+  }
   // 내가 띄운 서버가 맞는지: 내가 만든 강사 토큰을 받아 주는지로 확인한다
   const mine = async () => { try { return !!host && (await hostGet("/api/admin")).ok === true; } catch (e) { return false; } };
   const forget = async () => { host = null; child = null; await context.globalState.update("host", null); };
@@ -242,19 +306,89 @@ function activate(context) {
   async function lost() {
     const was = host && local();
     await forget();
-    if (was && base === was) { base = ""; await context.globalState.update("server", ""); await show({ text: "공유가 끝났습니다", kind: "err" }); }
+    if (was && base === was) { base = ""; bump(); await context.globalState.update("server", ""); await panel({ text: "공유가 끝났습니다", kind: "err" }); }
   }
   async function hostStatus() {
     if (!instructor) return post({ t: "host", none: true });
     if (starting) return;
     if (host && !(await mine())) await lost();          // 꺼졌거나 다른 프로그램이 그 포트를 쓰고 있다
     if (!host) return post({ t: "host", on: false, folder: folderPath(), dirs: shareDirs(), pick: context.globalState.get(pickKey(), null), want: context.globalState.get("hostPort", 8000) });
-    const s = await hostGet("/api/status");
-    post({ t: "host", on: true, folder: host.root, port: host.port, join: s.join, viewers: s.viewers, paused: s.paused, files: s.files });
+    const [s, st, vw] = await Promise.all([hostGet("/api/status"), hostGet("/api/state"), hostGet("/api/viewers").catch(() => ({ viewers: [] }))]);
+    post({ t: "host", on: true, folder: host.root, port: host.port, join: s.join, viewers: s.viewers, paused: s.paused, files: s.files,
+      names: (vw.viewers || []).map((v) => String(v.name || v.ip || "이름 없음")).slice(0, 100), point: st.point || null,
+      file: activeRel(), follow: !!context.globalState.get("follow", false) });
   }
+
+  // ── 강사: 편집기에서 바로 쓰는 강사 기능 ──────────────────────────────
+  // PlayLab은 확장에 커서 자리와 고른 글을 알려 주지 않는다(열린 파일의 경로만 안다).
+  // 그래서 "여기 보세요"는 강사가 복사한 글(클립보드)이 그 파일의 어디에 있는지 찾아서 보낸다. 줄·셀 번호를 직접 적어도 된다.
+  function activePath() {
+    const e = vscode.window.activeTextEditor, f = e && e.document && (e.document.fileName || (e.document.uri && e.document.uri.fsPath));
+    return f && f !== tabFile() ? f : "";
+  }
+  // 편집기에 열린 파일의 공유 폴더 안 경로. 공유 폴더 밖이면 ""
+  function activeRel() {
+    const f = activePath();
+    if (!f || !host) return "";
+    const rel = path.relative(host.root, f);
+    return !rel || rel.split(path.sep)[0] === ".." || path.isAbsolute(rel) ? "" : rel.split(path.sep).join("/");
+  }
+  const norm = (t) => String(t).replace(/\r\n?/g, "\n");
+  // 복사한 글이 파일의 몇째 줄(노트북은 몇째 셀)에 있는지. 학생이 보는 것은 저장된 파일이므로 디스크의 것을 본다
+  function locate(file, clip) {
+    const want = norm(clip).replace(/^\n+|\s+$/g, "");
+    if (!want.trim()) return 0;
+    const text = norm(fs.readFileSync(file, "utf8")), firstLine = want.split("\n").find((l) => l.trim()) || "";
+    if (/\.ipynb$/i.test(file)) {
+      let cells = [];
+      try { cells = (JSON.parse(text).cells || []).map((c) => norm(Array.isArray(c.source) ? c.source.join("") : c.source || "")); } catch (e) { return 0; }
+      let i = cells.findIndex((c) => c.includes(want));
+      if (i < 0) i = cells.findIndex((c) => c.split("\n").some((l) => l.trim() === firstLine.trim()));
+      return i + 1;
+    }
+    let at = text.indexOf(want);
+    if (at < 0) { const i = text.split("\n").findIndex((l) => l.trim() === firstLine.trim()); return i + 1; }
+    at += want.length - want.trimStart().length;
+    return text.slice(0, at).split("\n").length;
+  }
+  async function sendPoint(m) {
+    if (m.clear) { await hostPost("/api/point", {}); return "여기 보세요를 지웠습니다"; }
+    const file = activePath(), rel = activeRel();
+    if (!file) throw new Error("편집기에서 파일을 먼저 여세요");
+    if (!rel) throw new Error("공유 폴더 밖의 파일입니다: " + path.basename(file));
+    const nb = /\.ipynb$/i.test(file), unit = nb ? "번째 셀" : "줄";
+    let n = Math.floor(+m.n) || 0;
+    if (!n) {
+      const clip = await vscode.env.clipboard.readText();
+      if (!String(clip || "").trim()) throw new Error("보여 줄 부분을 고르고 복사(⌘C / Ctrl+C)한 뒤 눌러 주세요");
+      n = locate(file, clip);
+      if (!n) throw new Error("복사한 글을 저장된 " + path.basename(file) + "에서 찾지 못했습니다. 저장했는지 확인해 주세요");
+    }
+    const r = await hostPost("/api/point", { path: rel, n });
+    if (!r.point) throw new Error("학생에게 공유되지 않는 파일입니다: " + rel);
+    return `여기 보세요: ${rel} ${n}${unit}`;
+  }
+  async function sendMsg(m) {
+    const r = await hostPost("/api/msg", { kind: String(m.kind || "text"), text: String(m.text || ""), lang: String(m.lang || "") });
+    if (!r.ok) throw new Error(r.msg || "보내지 못했습니다");
+    return "팝업 메시지를 보냈습니다";
+  }
+  // 편집기에서 다른 파일로 옮기면 학생에게 그 파일을 알린다(켜 두었을 때만)
+  let followT = null;
+  if (vscode.window.onDidChangeActiveTextEditor) context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(() => {
+    if (!instructor || !host) return;
+    clearTimeout(followT);
+    followT = setTimeout(async () => {
+      try {
+        const rel = activeRel();
+        if (rel && context.globalState.get("follow", false) && (await mine())) await hostPost("/api/point", { path: rel, n: 1 });
+        await hostStatus();
+      } catch (e) { /* 다음에 다시 */ }
+    }, 400);
+  }));
   async function hostStart(want, dir) {
     if (starting) return;
-    if (host && (await mine())) { base = local(); return show(null); }
+    if (host && (await mine())) return hostOpen();
     const top = folderPath();
     if (!top) throw new Error("PlayLab에서 공유할 폴더를 먼저 열어 주세요");
     if (typeof dir !== "string") throw new Error("공유할 폴더를 골라 주세요");
@@ -285,8 +419,7 @@ function activate(context) {
         if (up) {
           child = p; starting = false;
           await context.globalState.update("host", host);
-          base = local(); await context.globalState.update("server", base);
-          return show(null);                                // 내 공유를 강사 화면으로 연다
+          return hostOpen(false);                           // 탭은 열지 않는다. 강사 기능은 옆 막대에 있고, 탭은 "강사 화면 탭"을 누를 때 연다
         }
         if (!gone) kill(p.pid);
         host = null;
@@ -302,64 +435,53 @@ function activate(context) {
     if (host && (await mine())) kill(host.pid); else if (p && p.pid) kill(p.pid);
     await forget();
     if (was && base === was) { base = ""; await context.globalState.update("server", ""); }
-    await show({ text: "공유를 멈췄습니다", kind: "ok" });
+    bump();
+    await panel({ text: "공유를 멈췄습니다", kind: "ok" });
+  }
+  // 내 공유를 강사 화면으로 본다
+  async function hostOpen(tab = true) {
+    if (base !== local()) { base = local(); bump(); }
+    await context.globalState.update("server", base);
+    if (tab) await openTab();
+    await panel(null);
   }
 
-  // ── 화면에서 온 말 ───────────────────────────────────────────────────
-  let storeT = null;
+  // ── 옆 막대에서 온 말 ────────────────────────────────────────────────
+  // 옆 막대는 확장이 가진 화면(media/panel.html)뿐이다. 서버가 준 화면은 여기로 말을 보내지 못한다
   async function onMessage(m) {
     try {
-      if (m.t === "req") {
-        let r;
-        try { r = await relay(m); } catch (e) { r = { status: 0 }; }
-        post({ t: "res", id: m.id, ...r });
-      } else if (m.t === "sse") { sseOpen(m.id, m.url);
-      } else if (m.t === "sseClose") { sseClose(m.id);
-      } else if (m.t === "store") {                         // 화면의 localStorage 대신(글자 크기, 이름, 읽은 메시지 등)
-        const s = { ...context.globalState.get("store", {}) };
-        if (typeof m.k === "string" && m.k.length < 100) { if (m.v == null) delete s[m.k]; else s[m.k] = String(m.v).slice(0, 20000); }
-        await context.globalState.update("store", s);
-      } else if (m.t === "ready") {                         // 주소 넣는 화면이 떴다
-        post({ t: "hello", server: context.globalState.get("lastServer", ""), folder: folderPath(), instructor, note: shellNote });
-        shellNote = null;
-        await hostStatus();
-      } else if (m.t === "connect") { await connect(m.url);
-      } else if (m.t === "disconnect") { base = ""; await context.globalState.update("server", ""); await show(null);
-      } else if (m.t === "reload") { await show(null);
-      } else if (m.t === "local") {
-        const data = await get("/api/raw?path=" + q(m.path), 15000);
-        post({ t: "local", path: m.path, local: compare(m.path, data) });
-      } else if (m.t === "save") {
-        const r = await save(m.path);
-        post({ t: "saved", path: m.path, was: r.was, backup: r.backup || "" });
-        if (m.show) await vscode.window.showTextDocument(vscode.Uri.file(r.p));
-      } else if (m.t === "saveAll") {
-        const when = stamp(), n = { none: 0, diff: 0, same: 0, fail: 0 };
-        const files = (await json("/api/state")).files.map((f) => f[0]);
-        if (host && base === local()) throw new Error("내가 공유하는 폴더입니다. 받을 필요가 없습니다");
-        for (let i = 0; i < files.length; i++) {
-          try { n[(await save(files[i], when)).was]++; } catch (e) { n.fail++; }
-          if (i % 5 === 4) post({ t: "progress", done: i + 1, total: files.length });
-        }
-        post({ t: "savedAll", n, total: files.length, backup: n.diff ? BACKUP + "/" + when : "" });
-      } else if (m.t === "copy") {
-        await vscode.env.clipboard.writeText(String(m.text));
-        post({ t: "copied", id: m.id || 0 });
-      } else if (m.t === "link") {
-        if (/^https?:\/\/\S+$/i.test(String(m.url))) await vscode.env.openExternal(vscode.Uri.parse(m.url));
+      if (m.t === "ready") { await panel();
+      } else if (m.t === "connect") { if (instructor) throw new Error("강사용에서는 내 공유만 봅니다. 다른 공유는 학생용 확장으로 보세요"); await connect(m.url);
+      } else if (m.t === "disconnect") { await disconnect();
+      } else if (m.t === "openTab") { if (base) await openTab();
+      } else if (m.t === "browser") {                       // 편집기 탭 대신 바깥 브라우저로 본다
+        if (isMine()) await vscode.env.openExternal(vscode.Uri.parse(`http://localhost:${host.port}/#admin=${host.token}`));
+        else if (base) await vscode.env.openExternal(vscode.Uri.parse(base + "/"));
+      } else if (m.t === "copy") { await vscode.env.clipboard.writeText(String(m.text));
       } else if (/^host/.test(m.t)) {
-        // 공유 켜고 끄기는 강사용에서만, 그리고 주소 넣는 화면이나 내 공유 화면에서 온 것만 받는다
-        // (다른 사람 서버가 준 화면이 내 폴더를 공유하게 만들 수 없게)
-        if (!instructor) { if (m.t === "host") post({ t: "host", none: true }); return; }
-        if (mode === "page" && !(host && base === local())) return;
+        if (!instructor) { if (m.t === "host") post({ t: "host", none: true }); return; }   // 공유 켜고 끄기는 강사용에서만
         if (m.t === "host") await hostStatus();
-        else if (m.t === "hostStart" && mode === "shell") await hostStart(m.port, m.dir);
+        else if (m.t === "hostStart") await hostStart(m.port, m.dir);
         else if (m.t === "hostStop") await hostStop();
-        else if (m.t === "hostResume" && mode === "shell" && host && (await mine())) { base = local(); await show(null); }
-        else if (m.t === "hostOpen" && host && (await mine())) await vscode.env.openExternal(vscode.Uri.parse(`http://localhost:${host.port}/#admin=${host.token}`));
+        else if (m.t === "hostResume" && host && (await mine())) await hostOpen();
+        else if (host && (await mine())) {                    // 아래는 공유 중일 때만
+          let done = "";
+          if (m.t === "hostPause") await hostPost("/api/pause", { on: !!m.on });
+          else if (m.t === "hostPoint") done = await sendPoint(m);
+          else if (m.t === "hostMsg") done = await sendMsg(m);
+          else if (m.t === "hostFollow") await context.globalState.update("follow", !!m.on);
+          else if (m.t === "hostFile") {                      // 열린 파일 내용을 팝업 칸에 넣는다
+            const f = activePath();
+            if (!f) throw new Error("편집기에서 파일을 먼저 여세요");
+            if (fs.statSync(f).size > 100_000) throw new Error("파일이 너무 큽니다");
+            post({ t: "hostFile", text: fs.readFileSync(f, "utf8"), name: path.basename(f) });
+          }
+          if (done) post({ t: "done", for: m.t, message: done });
+          await hostStatus();
+        }
       }
     } catch (e) {
-      post({ t: "error", for: m.t, path: m.path || "", message: e && e.message ? e.message : String(e) });
+      post({ t: "error", for: m.t, message: e && e.message ? e.message : String(e) });
     }
   }
   async function connect(url) {
@@ -368,22 +490,24 @@ function activate(context) {
     const old = base;
     base = u.replace(/#.*$/, "").replace(/\/+$/, "");
     try { await json("/api/state"); } catch (e) { base = old; throw e; }   // 안 되면 주소를 바꾸지 않는다
+    bump();
     await context.globalState.update("server", base);
     await context.globalState.update("lastServer", base);
-    await show(null);
+    await openTab();
+    await panel(null);
   }
 
-  context.subscriptions.push(vscode.window.registerWebviewViewProvider("liveCode.view", {
+  context.subscriptions.push(vscode.window.registerWebviewViewProvider(viewId, {
     resolveWebviewView(v) {
       view = v;
       v.webview.options = { enableScripts: true };
       v.webview.onDidReceiveMessage(onMessage);
-      v.webview.html = media("shell.html").replace("<body>", '<body class="wait">');   // 서버에 묻는 동안 빈 화면
-      mode = "shell";
-      show().catch(() => {});
+      v.webview.html = media("panel.html");
     },
-  }), { dispose: stop }, { dispose: () => quit() });
+  }), { dispose: () => proxy.close() }, { dispose: () => quit() });
+  writeTab().catch(() => {});                                // 다리 번호가 바뀌었으면 열려 있던 탭이 따라오게
   process.once("exit", () => quit());
+  return { ready: proxyUp, key: KEY, tabFile };              // 시험에서 쓴다
 }
 
 module.exports = { activate, deactivate() { quit(); } };

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><title>Live Code</title>
+<style>
+html,body{margin:0;height:100%;background:#0d1117;color:#9aa4b2;font:14px/1.6 -apple-system,"Segoe UI","Malgun Gothic",sans-serif}
+div{display:flex;height:100%;align-items:center;justify-content:center;text-align:center;padding:20px}
+b{color:#e6edf3;font-size:16px}
+</style></head><body>
+<div><span><b>Live Code</b><br><span id="t"></span></span></div>
+<script>
+const C = __LC_CFG__;
+document.getElementById("t").textContent = C.text || "아직 연결되지 않았습니다. PlayLab 옆 막대의 Live Code에서 주소를 넣으세요.";
+// 연결되거나 서버가 살아나면 스스로 다시 읽는다
+setInterval(async () => {
+  try {
+    const r = await (await fetch("/__lc/info", { headers: { "X-LC-Key": C.key }, cache: "no-store" })).json();
+    if (r.rev !== C.rev || (C.text && r.on)) location.reload();
+  } catch (e) { /* 확장이 꺼졌다. 탭 파일이 알아서 가린다 */ }
+}, C.text ? 3000 : 1500);
+</script></body></html>

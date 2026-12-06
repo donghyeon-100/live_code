@@ -17,27 +17,32 @@ fs.writeFileSync(path.join(share, "nb.ipynb"), JSON.stringify({ cells: [{ cell_t
 const libs = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "live_code", "lib");
 if (fs.existsSync(libs)) fs.cpSync(libs, path.join(data, "lib"), { recursive: true });
 
-const sent = [], state = {}, shown = [], clip = [], opened = [], htmls = []; let handler;
-const view = { webview: { options: {}, asWebviewUri: (u) => "X:" + u.fsPath, onDidReceiveMessage: (f) => (handler = f), postMessage: (m) => sent.push(m), set html(v) { htmls.push(v); }, get html() { return htmls[htmls.length - 1]; } } };
+const sent = [], state = {}, shown = [], clip = [], opened = []; let handler, html = "", active = "", onActive = () => {};
+const view = { webview: { options: {}, onDidReceiveMessage: (f) => (handler = f), postMessage: (m) => sent.push(m), set html(v) { html = v; }, get html() { return html; } } };
 const vscode = { Uri: { file: (p) => ({ fsPath: p }), parse: (u) => u }, workspace: { workspaceFolders: [{ uri: { fsPath: ws } }] },
-  env: { clipboard: { writeText: async (t) => clip.push(t) }, openExternal: async (u) => opened.push(String(u)) },
-  window: { registerWebviewViewProvider: (id, p) => (p.resolveWebviewView(view), { dispose() {} }), showTextDocument: async (u) => shown.push(u.fsPath) } };
+  env: { clipboard: { writeText: async (t) => clip.push(t), readText: async () => clip[clip.length - 1] || "" }, openExternal: async (u) => opened.push(String(u)) },
+  window: { registerWebviewViewProvider: (id, p) => (p.resolveWebviewView(view), { dispose() {} }), showTextDocument: async (u) => shown.push(u.fsPath),
+    get activeTextEditor() { return active ? { document: { fileName: active } } : undefined; }, onDidChangeActiveTextEditor: (f) => ((onActive = f), { dispose() {} }) } };
 const load = Module._load; Module._load = function (r, ...a) { return r === "vscode" ? vscode : load.call(this, r, ...a); };
-const newCtx = () => ({ subscriptions: [], extensionPath: here, globalState: { get: (k, d) => state[k] ?? d, update: async (k, v) => (state[k] = v) } });
+const newCtx = () => ({ subscriptions: [], extensionPath: here, globalStorageUri: { fsPath: path.join(tmp, "store") }, globalState: { get: (k, d) => state[k] ?? d, update: async (k, v) => (state[k] = v) } });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, what, ms = 8000) { const end = Date.now() + ms; for (;;) { const v = fn(); if (v) return v; if (Date.now() > end) throw new Error("기다리다 끝남: " + what); await sleep(50); } }
+async function until(fn, what, ms = 8000) { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw new Error("기다리다 끝남: " + what); await sleep(50); } }
 const last = (t) => sent.filter((m) => m.t === t).pop();
 const count = (t) => sent.filter((m) => m.t === t).length;
 async function next(t, run) { const n = count(t); await run(); return until(() => count(t) > n && last(t), t); }
-let failed = 0, passed = 0, rid = 0;
+let failed = 0, passed = 0;
 const ok = (c, name) => { console.log((c ? "PASS " : "FAIL ") + name); if (c) passed++; else failed++; };
 const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
 const status = (port) => new Promise((res) => http.get(`http://127.0.0.1:${port}/api/status`, (r) => { let b = ""; r.on("data", (c) => (b += c)); r.on("end", () => { try { res(JSON.parse(b)); } catch (e) { res(null); } }); }).on("error", () => res(null)));
-// 화면이 하는 것처럼 확장을 거쳐 서버에 묻는다
-async function req(url, o = {}) { const id = ++rid; await handler({ t: "req", id, url, ...o }); const r = await until(() => sent.find((m) => m.t === "res" && m.id === id), "res " + url); return { ...r, text: r.b64 ? Buffer.from(r.b64, "base64").toString("utf8") : "" }; }
-const isPage = (h) => h.includes("__lcx") && h.includes('id="lcx"');
-const isShell = (h) => h.includes('id="hstart"') && !h.includes("__lcx");
+// 편집기 탭이 하는 것처럼 다리(확장이 127.0.0.1에 연 주소)에 묻는다
+let px = 0, key = "";
+async function tab(route, o = {}) { const r = await fetch(`http://127.0.0.1:${px}${route}`, o); const text = await r.text(); let j = null; try { j = JSON.parse(text); } catch (e) { /* 글 */ } return { status: r.status, type: r.headers.get("content-type") || "", text, j }; }
+const lc = (name, body, k = key) => tab("/__lc/" + name, { method: body ? "POST" : "GET", headers: { "X-LC-Key": k, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+const cfgOf = (h) => JSON.parse(/const C = (\{.*?\}), g = /.exec(h)[1]);
+const isPage = (h) => h.includes('id="lcx"') && h.includes("const store=");
+const isIdle = (h) => h.includes("<b>Live Code</b>") && !h.includes('id="lcx"');
+async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await freePort()); const api = ext.activate(ctx); px = await api.ready; key = api.key; return api; }
 
 (async () => {
   const port = await freePort();
@@ -45,109 +50,162 @@ const isShell = (h) => h.includes('id="hstart"') && !h.includes("__lcx");
     { env: { ...process.env, LIVE_CODE_ADMIN: "tok", PYTHONIOENCODING: "utf-8" }, stdio: "ignore" });
   let ctx = newCtx(), ext;
   try {
-    await until(() => false, "", 1).catch(() => {});
     for (let i = 0; ; i++) { if (await status(port)) break; if (i > 150) throw new Error("시험용 서버가 뜨지 않음"); await sleep(100); }
 
     // ── 학생용 ──
-    ext = require(path.join(here, "extension.js")); ext.activate(ctx);
-    await until(() => htmls.length >= 2, "처음 화면"); ok(isShell(view.webview.html), "처음에는 주소 넣는 화면");
-    const hello = await next("hello", () => handler({ t: "ready" })); ok(hello.folder === ws && hello.instructor === false, "실습 폴더 전달, 학생용");
-    ok((await next("host", () => handler({ t: "host" }))).none === true, "학생용에는 공유 켜고 끄기가 없음");
-    const n0 = htmls.length; await handler({ t: "hostStart", port: 1, dir: "" }); await sleep(300); ok(htmls.length === n0 && !state.host, "학생용은 공유 시작을 받지 않음");
-    const bad = await next("error", () => handler({ t: "connect", url: "127.0.0.1:1" })); ok(bad.for === "connect" && !state.server, "없는 주소는 연결하지 않고 알림: " + bad.message);
+    ext = require(path.join(here, "extension.js")); let api = await start(ctx, ext);
+    ok(html.includes('id="hstart"') && html.includes('id="copen"') && !html.includes("__LC_CFG__"), "옆 막대는 확장이 가진 화면");
+    const st0 = await next("state", () => handler({ t: "ready" })); ok(st0.folder === ws && st0.instructor === false && st0.base === "", "처음: 연결 안 됨, 실습 폴더 전달, 학생용");
+    ok((await until(() => last("host"), "host")).none === true, "학생용에는 공유 켜고 끄기가 없음");
+    await handler({ t: "hostStart", port: 1, dir: "" }); await handler({ t: "hostPoint", n: 1 }); await handler({ t: "hostMsg", kind: "text", text: "x" }); await sleep(300); ok(!state.host && !count("done") && !count("error"), "학생용은 공유 시작과 강사 기능을 받지 않음");
+    const tf = api.tabFile(); await until(() => fs.existsSync(tf), "탭 파일");
+    const tabHtml = fs.readFileSync(tf, "utf8");
+    ok(tf.startsWith(path.join(tmp, "store")) && tabHtml.includes(`http://127.0.0.1:${px}`) && !tabHtml.includes("__PORT__") && !tabHtml.includes(key), "탭 파일: 실습 폴더 밖에 두고, 다리 주소만 들어 있음(열쇠 없음)");
+    ok(isIdle((await tab("/")).text) && (await tab("/api/state")).status === 503, "연결 전: 탭에는 기다리는 화면");
+    ok((await tab("/__lc/ping")).status === 204, "다리가 떠 있는지 묻는 주소");
+    const bad = await next("error", () => handler({ t: "connect", url: "127.0.0.1:1" })); ok(bad.for === "connect" && !state.server && shown.length === 0, "없는 주소는 연결하지 않고 알림: " + bad.message);
 
-    await handler({ t: "connect", url: `127.0.0.1:${port}/#admin=abc` });
-    const page = view.webview.html;
-    ok(isPage(page) && state.server === `http://127.0.0.1:${port}`, "연결하면 웹 화면을 띄우고 주소를 기억");
-    ok(!/(src|href)="\/lib\//.test(page) && page.includes("hljs") && /<style id="hl-light">/.test(page), "처음부터 있는 라이브러리는 안에 넣음");
-    ok(!/(?<![\w.$])location\./.test(page.replace(/__lcLoc\./g, "")) && page.includes("__lcLoc.hash"), "주소(location)는 서버 주소로 바꿔 넣음");
-    const cfg = JSON.parse(/const C = (\{.*?\}), vs = /.exec(page)[1]);
-    ok(cfg.base === state.server && cfg.mine === false && cfg.admin === "" && cfg.folder === true, "화면 설정: 서버 주소, 강사 토큰 없음");
-    ok(page.indexOf("__lcx") < page.indexOf("const store="), "통신을 가로채는 코드가 웹 화면 코드보다 먼저 옴");
+    const rev0 = (await lc("info")).j.rev;
+    const st1 = await next("state", () => handler({ t: "connect", url: `127.0.0.1:${port}/#admin=abc` }));
+    ok(state.server === `http://127.0.0.1:${port}` && st1.base === state.server && st1.mine === false && st1.host === `127.0.0.1:${port}`, "연결하면 주소를 기억하고 옆 막대에 알림");
+    ok(shown.length === 1 && shown[0] === tf, "연결하면 탭 파일을 편집기에 엶");
+    const inf = (await lc("info")).j; ok(inf.rev > rev0 && inf.on === true, "연결이 바뀌면 번호가 올라감(열린 탭이 다시 읽는다)");
+    const page = (await tab("/")).text, cfg = cfgOf(page);
+    ok(isPage(page) && page.indexOf('id="lcx"') > page.indexOf("const store="), "탭: 서버의 웹 화면 그대로, 맨 아래에 받기 막대");
+    ok(cfg.key === key && cfg.base === state.server && cfg.mine === false && cfg.folder === true && !page.includes('replaceState(null,"","#admin='), "막대 설정: 열쇠, 서버 주소, 강사 토큰 없음");
 
-    const stt = await req("/api/state"); ok(stt.status === 200 && JSON.parse(stt.text).files.length === 3, "요청 전달: 파일 목록");
-    ok((await req("/api/raw?path=" + encodeURIComponent(".env"))).status === 404, "요청 전달: 공유에서 빠지는 파일은 404");
-    for (const u of ["http://127.0.0.1:" + port + "/api/state", "//example.com/x", "api/state"]) ok((await req(u)).status === 0, "서버 밖 주소는 넘기지 않음: " + u);
-    ok((await req("/api/msg", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "text", text: "x" }) })).status === 403, "강사 토큰 없이는 팝업을 못 보냄");
-    ok((await req("/api/msg", { method: "POST", headers: { "X-Admin": "tok", "Content-Type": "application/json" }, body: JSON.stringify({ kind: "code", text: "print(1)", lang: "python" }) })).status === 200, "강사 토큰이 있으면 보냄(머리말 전달)");
-    ok(JSON.parse((await req("/api/msgs")).text).msgs[0].text === "print(1)", "팝업 메시지를 받음");
-    const nb = JSON.parse((await req("/api/doc?path=nb.ipynb")).text), img = nb.cells[0].o[0];
-    const bl = await req("/api/blob?h=" + img.h + "&path=nb.ipynb"); ok(bl.status === 200 && /^image\/png/.test(bl.type) && bl.b64.length > 50, "노트북 그림 출력을 받아 옴");
-    if (fs.existsSync(path.join(data, "lib", "KaTeX"))) { const css = await req("/lib/KaTeX/0.16.9/katex.min.css"); ok(css.status === 200 && css.text.includes("data:font/woff2;base64,") && !/url\(fonts\/[\w-]+\.woff2\)/.test(css.text), "수식 글꼴을 CSS 안에 넣음"); }
+    const stt = await tab("/api/state"); ok(stt.status === 200 && stt.j.files.length === 3, "요청 전달: 파일 목록");
+    ok((await tab("/api/raw?path=" + encodeURIComponent(".env"))).status === 404, "요청 전달: 공유에서 빠지는 파일은 404");
+    const J = { "Content-Type": "application/json" };
+    ok((await tab("/api/msg", { method: "POST", headers: J, body: JSON.stringify({ kind: "text", text: "x" }) })).status === 403, "강사 토큰 없이는 팝업을 못 보냄");
+    ok((await tab("/api/msg", { method: "POST", headers: { ...J, "X-Admin": "tok" }, body: JSON.stringify({ kind: "code", text: "print(1)", lang: "python" }) })).status === 200, "강사 토큰이 있으면 보냄(머리말과 본문 전달)");
+    ok((await tab("/api/msgs")).j.msgs[0].text === "print(1)", "팝업 메시지를 받음");
+    const img = (await tab("/api/doc?path=nb.ipynb")).j.cells[0].o[0];
+    const bl = await fetch(`http://127.0.0.1:${px}/api/blob?h=${img.h}&path=nb.ipynb`); ok(bl.status === 200 && /^image\/png/.test(bl.headers.get("content-type")) && (await bl.arrayBuffer()).byteLength > 50, "노트북 그림 출력을 받아 옴");
+    if (fs.existsSync(path.join(data, "lib", "KaTeX"))) { const w = await fetch(`http://127.0.0.1:${px}/lib/KaTeX/0.16.9/fonts/KaTeX_Main-Regular.woff2`); ok(w.status === 200 && (await w.arrayBuffer()).byteLength > 1000, "수식 글꼴을 받아 옴"); }
 
-    await handler({ t: "sse", id: 901, url: "/events?c=t1&n=" + encodeURIComponent("시험") });
-    await until(() => sent.some((m) => m.t === "sseOpen" && m.id === 901), "sseOpen"); ok(true, "실시간 알림 연결");
-    const init = JSON.parse((await until(() => sent.find((m) => m.t === "sseMsg" && m.id === 901), "첫 알림")).data); ok("v" in init || init.init, "첫 알림을 받음");
+    // 실시간 알림(/events)이 끊기지 않고 흘러온다
+    const ac = new AbortController(), ev = await fetch(`http://127.0.0.1:${px}/events?c=t1&n=${encodeURIComponent("시험")}`, { signal: ac.signal });
+    let got = ""; const rd = ev.body.getReader(), dec = new TextDecoder();
+    (async () => { try { for (;;) { const { done, value } = await rd.read(); if (done) break; got += dec.decode(value); } } catch (e) { /* 닫음 */ } })();
+    await until(() => got.includes("data:"), "첫 알림"); ok(/^text\/event-stream/.test(ev.headers.get("content-type")), "실시간 알림 연결, 첫 알림을 받음");
     fs.writeFileSync(path.join(share, "src/app.py"), "a = 1\nb = 22\nc = 3\n");
-    await until(() => sent.some((m) => m.t === "sseMsg" && m.id === 901 && (JSON.parse(m.data).changed || []).some((c) => c[0] === "src/app.py")), "저장 알림"); ok(true, "강사가 저장하면 알림이 옴");
-    ok(JSON.stringify(JSON.parse((await req("/api/doc?path=src/app.py")).text).chg) === "[[2,3]]", "바뀐 줄 정보");
-    await handler({ t: "sseClose", id: 901 }); const nMsg = count("sseMsg");
-    fs.writeFileSync(path.join(share, "note.md"), "# 메모 2\n"); await sleep(1200); ok(count("sseMsg") === nMsg, "닫은 알림은 더 오지 않음");
+    await until(() => got.includes("src/app.py"), "저장 알림"); ok(true, "강사가 저장하면 알림이 옴");
+    ok(JSON.stringify((await tab("/api/doc?path=src/app.py")).j.chg) === "[[2,3]]", "바뀐 줄 정보");
+    ac.abort();
 
-    // 저장값(화면의 localStorage 대신)
-    await handler({ t: "store", k: "fs", v: "17" }); await handler({ t: "store", k: "name", v: "김학생" }); await handler({ t: "store", k: "fs", v: "18" }); await handler({ t: "store", k: "gone", v: "1" }); await handler({ t: "store", k: "gone", v: null });
-    ok(state.store.fs === "18" && state.store.name === "김학생" && !("gone" in state.store), "저장값을 확장이 보관");
-    await handler({ t: "reload" }); ok(JSON.parse(/const C = (\{.*?\}), vs = /.exec(view.webview.html)[1]).store.fs === "18", "다시 그리면 저장값이 화면에 들어감");
-
-    // 받기
-    ok((await next("local", () => handler({ t: "local", path: "src/app.py" }))).local === "none", "내 폴더에 없음");
-    let s = await next("saved", () => handler({ t: "save", path: "src/app.py", show: true }));
-    ok(s.was === "none" && !s.backup && fs.readFileSync(path.join(ws, "src/app.py"), "utf8") === "a = 1\nb = 22\nc = 3\n" && shown.length === 1, "새 파일로 받고 편집기에 엶");
-    ok((await next("saved", () => handler({ t: "save", path: "src/app.py" }))).was === "same", "같은 내용이면 건드리지 않음");
+    // 받기 (열쇠가 있어야 한다)
+    ok((await lc("info", null, "")).status === 403 && (await lc("save", { path: "src/app.py" }, "x".repeat(32))).status === 403 && !fs.existsSync(path.join(ws, "src")), "열쇠 없이는 받기를 시킬 수 없음");
+    ok((await new Promise((res) => http.get({ host: "127.0.0.1", port: px, path: "/__lc/info", headers: { "X-LC-Key": key, Host: "evil.example:80" } }, (r) => { r.resume(); res(r.statusCode); }).on("error", () => res(0)))) === 403, "다른 이름으로 들어온 요청은 받지 않음");
+    ok((await lc("local?path=src/app.py")).j.local === "none", "내 폴더에 없음");
+    let s = (await lc("save", { path: "src/app.py", show: true })).j;
+    ok(s.was === "none" && !s.backup && fs.readFileSync(path.join(ws, "src/app.py"), "utf8") === "a = 1\nb = 22\nc = 3\n" && shown.length === 2 && shown[1] === path.join(ws, "src", "app.py"), "새 파일로 받고 편집기에 엶");
+    ok((await lc("save", { path: "src/app.py" })).j.was === "same", "같은 내용이면 건드리지 않음");
     fs.writeFileSync(path.join(ws, "src/app.py"), "내가 고친 내용\n");
-    ok((await next("local", () => handler({ t: "local", path: "src/app.py" }))).local === "diff", "내가 고치면 내 파일과 다름");
-    s = await next("saved", () => handler({ t: "save", path: "src/app.py" }));
+    ok((await lc("local?path=src/app.py")).j.local === "diff", "내가 고치면 내 파일과 다름");
+    s = (await lc("save", { path: "src/app.py" })).j;
     ok(s.was === "diff" && fs.readFileSync(path.join(ws, s.backup), "utf8") === "내가 고친 내용\n" && fs.readFileSync(path.join(ws, "src/app.py"), "utf8") === "a = 1\nb = 22\nc = 3\n", "다르면 백업 뒤 덮어씀");
-    for (const p of ["../evil.py", "/etc/x", "src/../../evil.py", "src\\..\\x.py", ".live_code_backup/x.py", ".env"]) { const e = await next("error", () => handler({ t: "save", path: p })); ok(e.for === "save", "거절: " + p + " → " + e.message); }
+    for (const p of ["../evil.py", "/etc/x", "src/../../evil.py", "src\\..\\x.py", ".live_code_backup/x.py", ".env"]) { const e = await lc("save", { path: p }); ok(e.status === 400 && e.j.message, "거절: " + p + " → " + e.j.message); }
     ok(!fs.existsSync(path.join(tmp, "evil.py")) && !fs.existsSync(path.join(ws, ".env")), "폴더 밖에 쓰지 않고 빠지는 파일도 받지 않음");
     fs.writeFileSync(path.join(ws, "note.md"), "내 메모\n");
-    const all = await next("savedAll", () => handler({ t: "saveAll" }));
+    const all = (await lc("saveAll", {})).j;
     ok(all.n.none === 1 && all.n.diff === 1 && all.n.same === 1 && all.n.fail === 0 && fs.existsSync(path.join(ws, all.backup, "note.md")) && fs.existsSync(path.join(ws, "nb.ipynb")), "전체 받기: 새로 1, 덮어씀 1, 그대로 1");
-    await next("copied", () => handler({ t: "copy", text: "print(1)", id: 1 })); ok(clip[0] === "print(1)", "복사");
-    await handler({ t: "link", url: "https://example.com/a" }); await handler({ t: "link", url: "file:///etc/passwd" }); await handler({ t: "link", url: "javascript:alert(1)" });
-    ok(opened.length === 1 && opened[0] === "https://example.com/a", "http 주소만 브라우저로 넘김");
+    await lc("copy", { text: "print(1)" }); ok(clip[0] === "print(1)", "복사");
+    ok((await lc("stop", {})).status === 403, "학생용은 공유 중지를 받지 않음");
+    await handler({ t: "browser" }); ok(opened.length === 1 && opened[0] === state.server + "/", "탭 대신 브라우저로 열기");
+    await handler({ t: "openTab" }); ok(shown.length === 3 && shown[2] === tf, "화면 열기: 탭 파일을 다시 엶");
 
-    await handler({ t: "disconnect" }); ok(isShell(view.webview.html) && state.server === "" && state.lastServer === `http://127.0.0.1:${port}`, "연결 끊기: 주소 넣는 화면으로, 주소는 기억");
-    ok((await next("hello", () => handler({ t: "ready" }))).server === state.lastServer, "지난 주소를 칸에 채워 줌");
+    const rev1 = (await lc("info")).j.rev;
+    ok((await lc("bye", {})).status === 200, "탭의 연결 끊기");
+    await until(() => state.server === "", "끊김"); const inf2 = (await lc("info")).j;
+    ok(inf2.rev > rev1 && inf2.on === false && isIdle((await tab("/")).text) && state.lastServer === `http://127.0.0.1:${port}`, "연결 끊기: 탭은 기다리는 화면으로, 주소는 기억");
+    ok((await next("state", () => handler({ t: "ready" }))).last === state.lastServer, "지난 주소를 칸에 채워 줌");
+    // 서버가 죽은 주소가 남아 있으면 탭에 알리고 다시 붙는다
+    state.server = "http://127.0.0.1:1";
+    for (const x of ctx.subscriptions) x.dispose();
+    ctx = newCtx(); api = await start(ctx, ext);
+    const dead = (await tab("/")).text; ok(isIdle(dead) && dead.includes("답하지 않습니다"), "서버가 답하지 않으면 탭에 알림");
+    ok(fs.readFileSync(tf, "utf8").includes(`http://127.0.0.1:${px}`), "다리 번호가 바뀌면 탭 파일도 따라 바뀜");
+    state.server = "";
     for (const x of ctx.subscriptions) x.dispose();
 
     // ── 강사용 ──
     process.env.LIVE_CODE_EXT_ROLE = "instructor"; process.env.LIVE_CODE_EXT_DATA = data;
-    ctx = newCtx(); ext.activate(ctx); await sleep(200);
+    ctx = newCtx(); api = await start(ctx, ext);
     fs.mkdirSync(path.join(ws, "02_shared", "day1"), { recursive: true }); fs.mkdirSync(path.join(ws, "01_lecture")); fs.mkdirSync(path.join(ws, ".git"));
     fs.writeFileSync(path.join(ws, "02_shared", "day1", "a.py"), "x = 1\n"); fs.writeFileSync(path.join(ws, "01_lecture", "secret.md"), "강사만\n");
-    ok((await next("hello", () => handler({ t: "ready" }))).instructor === true, "강사용");
+    sent.length = 0;
+    ok((await next("state", () => handler({ t: "ready" }))).instructor === true, "강사용");
     const off = await until(() => last("host") && !last("host").none && last("host"), "host");
     ok(off.on === false && off.folder === ws && off.dirs.includes("02_shared") && off.dirs.includes("02_shared/day1") && off.dirs.includes("01_lecture") && !off.dirs.includes(".git") && !off.dirs.some((d) => d.startsWith(".live_code_backup")), "강사: 꺼져 있고 공유할 폴더 후보가 옴");
     for (const b of [undefined, "../share", "nope"]) { const e = await next("error", () => handler({ t: "hostStart", port: 1, dir: b })); ok(e.for === "hostStart", "강사: 거절 " + b + " → " + e.message); }
-    const hp = await freePort();
+    const hp = await freePort(), nShown = shown.length;
     await handler({ t: "hostStart", port: hp, dir: "02_shared" });
-    const hpage = view.webview.html, hcfg = JSON.parse(/const C = (\{.*?\}), vs = /.exec(hpage)[1]);
-    ok(isPage(hpage) && state.host.pid > 0 && state.server === "http://127.0.0.1:" + hp && state.hostPort === hp, "강사: 공유를 시작하면 내 공유를 웹 화면으로 엶");
-    ok(hcfg.mine === true && hcfg.admin === state.host.token && hcfg.admin.length >= 20, "강사: 화면이 강사 화면으로 열림(강사 토큰 전달)");
+    const hpage = (await tab("/")).text, hcfg = cfgOf(hpage), tok = state.host.token;
+    ok(isPage(hpage) && state.host.pid > 0 && state.server === "http://127.0.0.1:" + hp && state.hostPort === hp && shown.length === nShown, "강사: 공유를 시작해도 탭은 열지 않음(강사 기능은 옆 막대)");
+    await handler({ t: "hostResume" }); ok(shown.length === nShown + 1 && shown[nShown] === api.tabFile(), "강사: 강사 화면 탭을 누르면 탭 파일을 엶");
+    ok(hcfg.mine === true && tok.length >= 20 && hpage.includes(`"#admin=${tok}"`) && hpage.indexOf("#admin=") < hpage.indexOf("const store="), "강사: 탭이 강사 화면으로 열림(토큰은 다리가 넣어 줌)");
+    ok(!fs.readFileSync(tf, "utf8").includes(tok), "강사: 토큰은 탭 파일에 적지 않음(화면에 비치지 않게)");
+    ok(last("state").mine === true && (await until(() => last("host") && last("host").on && last("host"), "host on")).join, "강사: 옆 막대에 공유 중과 학생 주소");
     ok((await status(hp)).root === "02_shared" && state["hostDir:" + ws] === "02_shared", "강사: 고른 폴더만 공유됨");
-    const fl = JSON.parse((await req("/api/state")).text).files.map((f) => f[0]); ok(fl.length === 1 && fl[0] === "day1/a.py", "강사: 고르지 않은 폴더(01_lecture)는 보이지 않음");
-    ok((await req("/api/admin", { headers: { "X-Admin": hcfg.admin } })).text === '{"ok":true}' && (await req("/api/admin", { headers: { "X-Admin": "tok" } })).text === '{"ok":false}', "강사: 내 토큰만 강사로 인정");
-    ok((await req("/api/pause", { method: "POST", headers: { "X-Admin": hcfg.admin, "Content-Type": "application/json" }, body: '{"on":true}' })).status === 200 && (await status(hp)).paused === true, "강사: 화면에서 일시정지");
-    const se = await next("error", () => handler({ t: "save", path: "day1/a.py" })); ok(/받을 필요/.test(se.message) && !fs.existsSync(path.join(ws, "day1")), "강사: 내가 공유하는 파일은 내 폴더에 다시 받지 않음");
-    const pid = state.host.pid, nh = htmls.length;
-    await handler({ t: "hostStart", port: hp, dir: "02_shared" }); ok(state.host.pid === pid && htmls.length === nh, "강사: 공유 화면에서는 또 시작하지 않음");
-    await handler({ t: "hostStop" });
-    ok(isShell(view.webview.html) && state.host === null && state.server === "", "강사: 공유 중지 → 주소 넣는 화면으로");
-    ok((await next("hello", () => handler({ t: "ready" }))).note.text === "공유를 멈췄습니다", "강사: 멈췄다고 알림");
+    const fl = (await tab("/api/state")).j.files.map((f) => f[0]); ok(fl.length === 1 && fl[0] === "day1/a.py", "강사: 고르지 않은 폴더(01_lecture)는 보이지 않음");
+    ok((await tab("/api/admin", { headers: { "X-Admin": tok } })).text === '{"ok":true}' && (await tab("/api/admin", { headers: { "X-Admin": "tok" } })).text === '{"ok":false}', "강사: 내 토큰만 강사로 인정");
+    ok((await tab("/api/pause", { method: "POST", headers: { ...J, "X-Admin": tok }, body: '{"on":true}' })).status === 200 && (await status(hp)).paused === true, "강사: 탭에서 일시정지");
+    const se = await lc("save", { path: "day1/a.py" }); ok(se.status === 400 && /받을 필요/.test(se.j.message) && !fs.existsSync(path.join(ws, "day1")), "강사: 내가 공유하는 파일은 내 폴더에 다시 받지 않음");
+    await handler({ t: "browser" }); ok(opened[opened.length - 1] === `http://localhost:${hp}/#admin=${tok}`, "강사: 브라우저로 열면 강사용 주소");
+    await tab("/api/pause", { method: "POST", headers: { ...J, "X-Admin": tok }, body: '{"on":false}' });
+    // 편집기에서 바로 쓰는 강사 기능
+    const hostOn = () => until(() => { const h = last("host"); return h && h.on && h; }, "host on");
+    const stNow = async () => (await tab("/api/state")).j;
+    await handler({ t: "hostPause", on: true }); ok((await status(hp)).paused === true && (await hostOn()).paused === true, "강사: 옆 막대에서 일시정지");
+    await handler({ t: "hostPause", on: false }); ok((await status(hp)).paused === false, "강사: 옆 막대에서 공유 재개");
+    let e1 = await next("error", () => handler({ t: "hostPoint" })); ok(/파일을 먼저/.test(e1.message), "강사: 열린 파일이 없으면 여기 보세요를 보내지 않음");
+    fs.writeFileSync(path.join(ws, "02_shared", "day1", "a.py"), "import os\n\ndef f(x):\n    y = x + 1\n    return y\n\nprint(f(1))\n");
+    fs.writeFileSync(path.join(ws, "02_shared", "day1", "n.ipynb"), JSON.stringify({ cells: [{ cell_type: "markdown", metadata: {}, source: ["# 제목\n", "설명"] }, { cell_type: "code", metadata: {}, source: "a = 1\nb = 2", outputs: [], execution_count: null }, { cell_type: "code", metadata: {}, source: ["c = a + b\n", "print(c)"], outputs: [], execution_count: null }], metadata: {}, nbformat: 4, nbformat_minor: 5 }));
+    await until(async () => (await stNow()).files.length === 2, "새 파일이 공유에 보임");
+    active = path.join(ws, "01_lecture", "secret.md"); clip.push("강사만");
+    e1 = await next("error", () => handler({ t: "hostPoint" })); ok(/공유 폴더 밖/.test(e1.message) && !(await stNow()).point, "강사: 공유 폴더 밖의 파일은 여기 보세요를 보내지 않음");
+    active = path.join(ws, "02_shared", "day1", "a.py"); onActive();
+    ok((await until(() => { const h = last("host"); return h && h.file === "day1/a.py" && h; }, "열린 파일")).follow === false, "강사: 옆 막대에 편집기의 열린 파일이 보임");
+    clip.push("    y = x + 1\r\n    return y\r\n");
+    let d1 = await next("done", () => handler({ t: "hostPoint" })); let pt = (await stNow()).point;
+    ok(pt && pt.path === "day1/a.py" && pt.n === 4 && /4줄/.test(d1.message), "강사: 복사한 부분이 있는 줄로 여기 보세요 (" + d1.message + ")");
+    ok((await hostOn()).point.n === 4, "강사: 옆 막대에 보내는 중인 자리가 보임");
+    clip.push("print(f(1))"); await next("done", () => handler({ t: "hostPoint" })); ok((await stNow()).point.n === 7, "강사: 한 줄만 복사해도 찾음");
+    clip.push("없는 글"); e1 = await next("error", () => handler({ t: "hostPoint" })); ok(/찾지 못했습니다/.test(e1.message) && (await stNow()).point.n === 7, "강사: 못 찾으면 알리고 앞의 것을 그대로 둠");
+    await next("done", () => handler({ t: "hostPoint", n: 3 })); ok((await stNow()).point.n === 3, "강사: 줄 번호로 여기 보세요");
+    await next("done", () => handler({ t: "hostPoint", clear: true })); ok((await stNow()).point === null, "강사: 여기 보세요 지우기");
+    active = path.join(ws, "02_shared", "day1", "n.ipynb"); clip.push("c = a + b");
+    d1 = await next("done", () => handler({ t: "hostPoint" })); pt = (await stNow()).point;
+    ok(pt.path === "day1/n.ipynb" && pt.n === 3 && /3번째 셀/.test(d1.message), "강사: 노트북은 복사한 글이 있는 셀로 (" + d1.message + ")");
+    clip.push("설명"); await next("done", () => handler({ t: "hostPoint" })); ok((await stNow()).point.n === 1, "강사: 마크다운 셀도 찾음");
+    await handler({ t: "hostFollow", on: true }); ok(state.follow === true, "강사: 파일 따라 알리기 켬");
+    active = path.join(ws, "02_shared", "day1", "a.py"); onActive();
+    await until(async () => { const q2 = (await stNow()).point; return q2 && q2.path === "day1/a.py" && q2.n === 1; }, "따라 알리기"); ok(true, "강사: 편집기에서 파일을 옮기면 학생에게 그 파일을 알림");
+    await handler({ t: "hostFollow", on: false }); active = path.join(ws, "02_shared", "day1", "n.ipynb"); onActive(); await sleep(900);
+    ok((await stNow()).point.path === "day1/a.py", "강사: 끄면 알리지 않음");
+    d1 = await next("done", () => handler({ t: "hostMsg", kind: "code", text: "print('안녕')", lang: "python" }));
+    const ms = (await tab("/api/msgs")).j.msgs; ok(ms.length === 1 && ms[0].text === "print('안녕')" && ms[0].kind === "code", "강사: 옆 막대에서 팝업 메시지 보냄");
+    e1 = await next("error", () => handler({ t: "hostMsg", kind: "link", text: "주소 아님" })); ok(e1.for === "hostMsg" && /링크/.test(e1.message), "강사: 서버가 거절하면 그 문구를 보여 줌: " + e1.message);
+    active = path.join(ws, "02_shared", "day1", "a.py");
+    ok((await next("hostFile", () => handler({ t: "hostFile" }))).text.startsWith("import os"), "강사: 열린 파일 내용을 팝업 칸에 넣음");
+    e1 = await next("error", () => handler({ t: "connect", url: `127.0.0.1:${port}` })); ok(/학생용/.test(e1.message) && state.server === "http://127.0.0.1:" + hp, "강사용은 남의 공유에 연결하지 않음(학생용이 따로 있다)");
+    const pid = state.host.pid;
+    await handler({ t: "hostStart", port: hp, dir: "02_shared" }); ok(state.host.pid === pid, "강사: 공유 중에는 또 시작하지 않음");
+    ok((await lc("stop", {})).status === 200, "강사: 탭의 공유 중지");
+    await until(() => state.host === null, "중지");
+    ok(state.server === "" && isIdle((await tab("/")).text), "강사: 공유 중지 → 탭은 기다리는 화면으로");
+    ok((await until(() => sent.find((m) => m.t === "state" && m.note && m.note.text === "공유를 멈췄습니다"), "알림")), "강사: 멈췄다고 알림");
     await until(() => { try { process.kill(pid, 0); return false; } catch (e) { return true; } }, "서버 프로세스 끝남");
     ok((await status(hp)) === null, "강사: 중지하면 서버 프로세스가 끝나고 주소가 닫힘");
     ok((await status(port)) !== null, "강사: 다른 Live Code 서버는 건드리지 않음");
     // 쓰는 중인 포트(시험용 서버의 포트)로 시작하면 다음 번호에서 열린다
     await handler({ t: "hostStart", port, dir: "02_shared" });
     ok(state.host && state.host.port > port && state.host.port < port + 10, "강사: 포트가 쓰는 중이면 다음 번호로 엶 (" + (state.host && state.host.port) + ")");
-    // 다른 사람 서버의 화면을 보고 있을 때는 그 화면이 내 공유를 건드리지 못한다
-    const mine = state.host.pid;
-    await handler({ t: "hostStop" }); await sleep(300);
-    await handler({ t: "connect", url: `127.0.0.1:${port}` }); const nh2 = htmls.length;
-    await handler({ t: "hostStart", port: hp, dir: "" }); await handler({ t: "hostOpen" }); await sleep(400);
-    ok(htmls.length === nh2 && !state.host && opened.length === 1, "강사: 다른 서버의 화면에서 온 공유 시작은 받지 않음");
-    void mine;
+    await handler({ t: "hostPoint", n: 1 }); await sleep(200);
+    await handler({ t: "hostStop" }); await until(() => state.host === null, "중지 2");
+    const nd = count("done"); await handler({ t: "hostPoint", n: 1 }); await handler({ t: "hostMsg", kind: "text", text: "x" }); await sleep(300);
+    ok(count("done") === nd && state.server === "", "강사: 공유가 꺼져 있으면 강사 기능을 보내지 않음");
   } catch (e) { console.log("ERROR " + (e.stack || e.message) + "\n마지막 오류: " + JSON.stringify(last("error") || null)); failed++; }
   finally { for (const x of ctx.subscriptions) x.dispose(); if (ext) ext.deactivate(); srv.kill(); await sleep(300); fs.rmSync(tmp, { recursive: true, force: true }); }
   console.log(failed ? `실패 ${failed}개 (통과 ${passed}개)` : `모두 통과 (${passed}개)`); process.exit(failed ? 1 : 0);
