@@ -1,0 +1,39 @@
+{
+  "name": "live-code-viewer",
+  "displayName": "Live Code",
+  "publisher": "skn-live-code",
+  "version": "0.4.0",
+  "description": "강사가 Live Code로 공유하는 파일을 PlayLab 안에서 보고, 내 실습 폴더에 바로 받습니다. (시제품)",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "main": "extension.js",
+  "activationEvents": [
+    "onView:liveCode.view"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "liveCode",
+          "title": "Live Code",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "liveCode": [
+        {
+          "type": "webview",
+          "id": "liveCode.view",
+          "name": "Live Code"
+        }
+      ]
+    }
+  }
+}
