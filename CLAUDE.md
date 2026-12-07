@@ -14,6 +14,7 @@
 | `start_live_code.command` | mac용 실행 파일. 더블클릭하면 실행 창이 뜬다 |
 | `my_notes.pyw` | 내 자료 보기. `live_code.py`를 `--private --open`으로 부르는 몇 줄짜리 파일 |
 | `start_my_notes.bat` · `start_my_notes.command` | 내 자료 보기 실행 파일(Windows · mac) |
+| `README.md` | GitHub 첫 화면의 짧은 소개. 받는 방법과 실행 방법 |
 | `test_live_code.py` | 자동 테스트(unittest). 서버를 실제로 띄우는 테스트 포함 |
 
 ## 실행과 테스트
@@ -142,7 +143,7 @@ mac에서 확인한 것: `14_aws` 폴더를 띄워 3일차 교안(392KB)을 열�
 
 1. `VERSION`을 올리고 `RELEASES` 맨 위에 한 덩어리를 더한다(테스트가 순서와 `VERSION` 일치를 본다). 기능이 늘면 가운데 숫자, 고치기만 했으면 끝 숫자를 올린다.
 2. 커밋하고 푸시한다.
-3. `gh release create v1.5.0 --title "v1.5.0 업데이트 내역 보기" --notes "$(uv run --no-project live_code.py --release-notes 1.5.0)"`
+3. `gh release create v1.5.0 --title "[웹 버전] 1.5.0 · 업데이트 내역 보기" --notes "$(uv run --no-project live_code.py --release-notes 1.5.0)"`
 
 지난 버전의 태그는 v1.0.0 `00396be`, v1.1.0 `6ec6bed`, v1.2.0 `9792af8`, v1.3.0 `eb90c7f`, v1.4.0 `e0d4e3a`에 붙인다. 날짜는 그 커밋의 날짜다.
 
@@ -216,7 +217,7 @@ mac에서 확인한 것: 테스트 3개 추가(전체 43개 통과), 브라우�
   - **바꾸기.** 받은 vsix를 직접 풀어(`unzip`) 확장 이름·만든이·버전·경로·CRC를 확인한 뒤(`vet`) 설치된 자리(`context.extensionPath`)의 파일을 바꾼다(`apply`). `package.json`을 맨 끝에 써서 중간에 멈추면 다음에 다시 한다. 없어진 파일은 지우지 않는다. `github.com`과 `*.githubusercontent.com`에서 https로만 받는다.
   - **다시 띄우기.** `vscode.commands.executeCommand("workbench.action.reloadWindow")`. 이름과 달리 PlayLab은 이 명령을 **그 확장만 다시 시작**으로 처리한다(`out/main/index.js`의 `m.method === "reload" → this.restart(id)`). 창과 다른 확장은 그대로다. 다시 뜨면 옆 막대에 "…로 업데이트했습니다"가 한 번 나온다(`globalState`의 `updated`).
   - **강사용은 공유 중이면 미룬다.** 다시 뜨면 공유가 꺼지기 때문이다. "새 버전이 있습니다. 공유를 멈추면 업데이트합니다"만 보이고, 공유 중지 때 한다(`updWait`).
-  - **새 버전을 내는 순서.** ① `package.json`의 버전을 올리고 묶는다 ② 커밋·푸시 ③ `gh release create playlab-v<버전> --latest=false …`로 vsix 두 개를 올린다. ②와 ③ 사이에는 확장이 "설치 파일이 아직 올라오지 않았습니다"로 넘어가고 다음에 다시 본다. **푸시가 곧 배포다.** 깨진 버전을 `main`에 올리면 깔려 있는 확장이 모두 받아 간다.
+  - **새 버전을 내는 순서.** ① `package.json`의 버전을 올리고 묶는다 ② 커밋·푸시 ③ `gh release create playlab-v<버전> --title "[PlayLab 확장] <버전> · <한 줄>" --latest=false …`로 vsix 두 개를 올린다(릴리즈 제목은 `[웹 버전]`·`[PlayLab 확장]`으로 시작해 목록에서 구분한다). ②와 ③ 사이에는 확장이 "설치 파일이 아직 올라오지 않았습니다"로 넘어가고 다음에 다시 본다. **푸시가 곧 배포다.** 깨진 버전을 `main`에 올리면 깔려 있는 확장이 모두 받아 간다.
   - **하지 않는 때.** 저장소에서 바로 돌릴 때(`build_vsix.py`가 옆에 있으면, 미리보기·시험), `LIVE_CODE_EXT_UPDATE=0`. 시험은 `LIVE_CODE_EXT_UPDATE_URL`로 받는 곳을 이 PC의 가짜 서버로 바꾸고 확장을 임시 폴더에 복사해 돌린다.
   - 0.7.3까지는 이 기능이 없으므로 0.8.0은 한 번 손으로 설치해야 한다. 확장은 옆 막대를 열어야 뜬다(`onView`). 옆 막대를 한 번도 열지 않으면 확인하지 않는다.
 - **시험과 미리보기.** `node playlab_extension/test_extension.js`는 가짜 `vscode`로 `extension.js`를 돌리고 서버를 빈 포트에 실제로 띄운다. 화면은 `node playlab_extension/dev_preview.js <작업 폴더> [포트]`로 본다(강사용은 앞에 `LIVE_CODE_EXT_ROLE=instructor`). 주소가 둘 찍힌다. "옆 막대"는 PlayLab 웹뷰의 CSP를 걸어 둔 옆 막대 화면이고, "탭"은 다리의 주소(8781번)라 브라우저에서 그대로 열면 탭에 뜨는 화면과 같다. 미리보기에는 편집기가 없어서 `/dev?active=<작업 폴더 기준 경로>&clip=<글>`로 열린 파일과 클립보드를 흉내 낸다. PlayLab에서 "확장 다시 시작"을 누르면 다른 확장도 다시 뜨고 **켜 둔 공유도 꺼지므로** 화면은 먼저 미리보기로 본다.
