@@ -133,6 +133,51 @@ def from_ime(e):
 
 
 
+def work_area(x: int, y: int):
+    """그 점이 있는 모니터에서 작업 표시줄을 뺀 영역 (왼쪽, 위, 오른쪽, 아래). 알 수 없으면 None.
+    Tk는 주 모니터의 크기만 알려 줘서, 모니터가 둘 이상일 때는 OS에 직접 묻는다."""
+    if not WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+        u = ctypes.WinDLL("user32")
+        u.MonitorFromPoint.restype, u.MonitorFromPoint.argtypes = wt.HMONITOR, [wt.POINT, wt.DWORD]
+        u.GetMonitorInfoW.restype, u.GetMonitorInfoW.argtypes = wt.BOOL, [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not u.GetMonitorInfoW(u.MonitorFromPoint(wt.POINT(int(x), int(y)), 2), ctypes.byref(mi)):   # 2: 가장 가까운 모니터
+            return None
+        r = mi.rcWork
+        return r.left, r.top, r.right, r.bottom
+    except Exception:
+        return None
+
+
+def bar_spot(area, width: int, top: int = 48):
+    """막대를 그 모니터의 위쪽 가운데에 놓을 자리."""
+    left, up, right, _ = area
+    return left + max(0, (right - left - width) // 2), up + top
+
+
+def popup_spot(bar, size, area, gap: int = 6, title: int = 32):
+    """팝업 창을 막대 바로 아래에 놓을 자리. 막대가 있는 모니터 밖으로 나가지 않게 한다.
+    bar는 막대의 (x, y, 너비, 높이), size는 팝업의 (너비, 높이), area는 그 모니터의 영역(없으면 그대로 둔다)."""
+    bx, by, _bw, bh = bar
+    w, h = size
+    x, y = bx, by + bh + gap
+    if area:
+        left, up, right, down = area
+        if y + h + title > down:                 # 아래에 자리가 없으면 막대 위로
+            y = by - h - title - gap
+        x = max(left, min(x, right - w))
+        y = max(up, min(y, down - h - title))
+    return x, y
+
+
 def hotkeys_windows(out: "queue.Queue") -> None:
     """Windows 전역 단축키. 다른 프로그램이 이미 쓰는 조합은 건너뛴다."""
     import ctypes
@@ -303,6 +348,7 @@ def main() -> int:
         w = pop["w"] = tk.Toplevel(root)
         w.title("팝업 메시지")
         w.attributes("-topmost", True)
+        w.withdraw()                             # 자리를 정한 뒤에 보인다(아래 place_popup)
         t = tk.Text(w, width=46, height=7, undo=True, font=f_ui, padx=px(6), pady=px(6))
         t.pack(padx=px(8), pady=(px(8), px(4)), fill="both", expand=True)
         foot = ttk.Frame(w)
@@ -401,6 +447,14 @@ def main() -> int:
         ttk.Button(foot, text="취소", command=w.destroy).pack(side="right", padx=4)
         t.bind("<Command-Return>" if MAC else "<Control-Return>", send)
         w.bind("<Escape>", lambda _e: w.destroy())
+        # 막대가 있는 모니터에, 막대 바로 아래에 띄운다. 자리를 정하지 않으면 Windows는 늘 주 모니터에 띄운다
+        w.update_idletasks()
+        bar = (root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height())
+        x, y = popup_spot(bar, (w.winfo_reqwidth(), w.winfo_reqheight()),
+                          work_area(bar[0] + bar[2] // 2, bar[1] + bar[3] // 2), gap=px(6), title=px(32))
+        w.geometry(f"+{x}+{y}")
+        w.deiconify()
+        w.lift()
         t.focus_set()
 
     def pump():
@@ -452,7 +506,10 @@ def main() -> int:
         signal.signal(signal.SIGTERM, lambda *_: q.put(("quit",)))
 
     root.update_idletasks()
-    root.geometry(f"+{max(0, (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2)}+48")   # 화면 위쪽 가운데
+    # 화면 위쪽 가운데. 모니터가 여럿이면 마우스가 있는 모니터에 놓는다(공유를 시작한 PlayLab 창이 있는 쪽)
+    area = work_area(*root.winfo_pointerxy()) or (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
+    x, y = bar_spot(area, root.winfo_reqwidth())
+    root.geometry(f"+{x}+{y}")
     root.deiconify()
     pump()
     tick()

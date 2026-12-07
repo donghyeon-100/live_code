@@ -654,6 +654,42 @@ class GitPullTest(unittest.TestCase):
         self.assertEqual((self.root / "plan.md").read_text(encoding="utf-8"), "이 PC에서 고친 내용\n")
 
 
+class BarPlacementTest(unittest.TestCase):
+    """강사 막대와 팝업 메시지 창의 자리. 모니터가 둘 이상일 때 주 모니터로 튀지 않아야 한다."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("host_bar", str(HERE / "playlab_extension" / "host_bar.pyw"))
+        spec = importlib.util.spec_from_loader("host_bar", loader)
+        cls.bar = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.bar)
+
+    SECOND = (1920, 4, 3840, 1036)           # 주 모니터 오른쪽에 붙은 둘째 모니터
+    LEFT = (-1920, 0, 0, 1040)               # 주 모니터 왼쪽에 붙은 모니터(좌표가 음수)
+
+    def test_bar_goes_to_the_given_monitor(self):
+        self.assertEqual(self.bar.bar_spot((0, 0, 1920, 1032), 416), (752, 48))
+        self.assertEqual(self.bar.bar_spot(self.SECOND, 416), (2672, 52))
+        self.assertEqual(self.bar.bar_spot(self.LEFT, 416), (-1168, 48))
+
+    def test_popup_opens_under_the_bar_on_the_same_monitor(self):
+        x, y = self.bar.popup_spot((2672, 52, 416, 33), (352, 164), self.SECOND)
+        self.assertEqual((x, y), (2672, 91))
+        x, y = self.bar.popup_spot((-1168, 48, 416, 33), (352, 164), self.LEFT)
+        self.assertEqual((x, y), (-1168, 87))
+
+    def test_popup_stays_inside_the_monitor(self):
+        left, up, right, down = self.SECOND
+        x, y = self.bar.popup_spot((3700, 52, 416, 33), (352, 164), self.SECOND)       # 막대가 오른쪽 끝에 걸쳐 있다
+        self.assertEqual(x, right - 352)
+        x, y = self.bar.popup_spot((2000, 980, 416, 33), (352, 164), self.SECOND)      # 아래에 자리가 없으면 막대 위로
+        self.assertLess(y + 164, 980)
+        self.assertGreaterEqual(y, up)
+
+    def test_popup_follows_the_bar_when_monitor_is_unknown(self):
+        self.assertEqual(self.bar.popup_spot((5000, 300, 416, 33), (352, 164), None), (5000, 339))   # mac 등
+
+
 class NoGitFolderTest(unittest.TestCase):
     def test_plain_folder_is_not_a_repo(self):
         with tempfile.TemporaryDirectory() as d:
