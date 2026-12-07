@@ -178,6 +178,53 @@ def popup_spot(bar, size, area, gap: int = 6, title: int = 32):
     return x, y
 
 
+def must_raise(topmost: bool, front, me, mine: bool, cls: str) -> bool:
+    """막대를 다시 맨 위로 올려야 하는가. 항상 위가 풀렸거나, 다른 프로그램의 항상 위 창이 덮었을 때다.
+    내 창(팝업 메시지)이나 펼쳐진 메뉴·풍선 도움말이 잠깐 덮은 것은 그대로 둔다."""
+    if not topmost:
+        return True
+    if not front or front == me or mine:
+        return False
+    return cls not in ("#32768", "tooltips_class32")
+
+
+def keep_on_top(widget) -> bool:
+    """(Windows) 막대의 '항상 위'를 지킨다. 올렸으면 True.
+    다른 프로그램이 항상 위를 풀거나(전체 화면 전환 등) 뒤에 뜬 항상 위 창이 덮으면 Tk는 스스로 돌아오지 못한다."""
+    if not WIN:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user = ctypes.windll.user32
+        user.GetAncestor.restype = user.WindowFromPoint.restype = ctypes.c_void_p
+        user.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        user.WindowFromPoint.argtypes = [wintypes.POINT]
+        user.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        user.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_uint]
+        me = user.GetAncestor(widget.winfo_id(), 2)                    # GA_ROOT
+        if not me:
+            return False
+        topmost = bool(user.GetWindowLongW(me, -20) & 0x8)              # GWL_EXSTYLE, WS_EX_TOPMOST
+        at = wintypes.POINT(widget.winfo_rootx() + widget.winfo_width() // 2, widget.winfo_rooty() + widget.winfo_height() // 2)
+        front = user.GetAncestor(user.WindowFromPoint(at), 2)
+        mine, cls = False, ""
+        if front and front != me:
+            pid, buf = wintypes.DWORD(0), ctypes.create_unicode_buffer(64)
+            user.GetWindowThreadProcessId(front, ctypes.byref(pid))
+            user.GetClassNameW(front, buf, 64)
+            mine, cls = pid.value == os.getpid(), buf.value
+        if not must_raise(topmost, front, me, mine, cls):
+            return False
+        # HWND_TOPMOST, 자리·크기는 그대로, 글자판(포커스)은 뺏지 않는다
+        user.SetWindowPos(me, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        return True
+    except Exception:
+        return False
+
+
 def hotkeys_windows(out: "queue.Queue") -> None:
     """Windows 전역 단축키. 다른 프로그램이 이미 쓰는 조합은 건너뛴다."""
     import ctypes
@@ -489,6 +536,8 @@ def main() -> int:
 
     def tick():
         work(poll)
+        if root.winfo_viewable():
+            keep_on_top(root)                # 항상 위가 풀렸거나 덮였으면 다시 올린다
         root.after(1500, tick)
 
     # 단축키용 주소를 적어 둔다. 나만 읽을 수 있게 하고, 끝날 때 지운다

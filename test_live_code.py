@@ -686,6 +686,15 @@ class BarPlacementTest(unittest.TestCase):
         self.assertLess(y + 164, 980)
         self.assertGreaterEqual(y, up)
 
+    def test_bar_comes_back_on_top(self):
+        up = self.bar.must_raise
+        self.assertTrue(up(False, 10, 10, False, ""))                    # 항상 위가 풀렸다
+        self.assertFalse(up(True, 10, 10, False, ""))                    # 맨 위에 잘 있다
+        self.assertTrue(up(True, 20, 10, False, "Chrome_WidgetWin_1"))   # 다른 프로그램의 창이 덮었다
+        self.assertFalse(up(True, 20, 10, True, "TkTopLevel"))           # 내 팝업 메시지 창
+        self.assertFalse(up(True, 20, 10, False, "#32768"))              # 펼쳐진 메뉴
+        self.assertFalse(up(True, None, 10, False, ""))                  # 알 수 없으면 건드리지 않는다
+
     def test_popup_follows_the_bar_when_monitor_is_unknown(self):
         self.assertEqual(self.bar.popup_spot((5000, 300, 416, 33), (352, 164), None), (5000, 339))   # mac 등
 
