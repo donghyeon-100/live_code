@@ -1756,7 +1756,7 @@ const LANG={yml:'yaml',htm:'html',txt:null,log:null,csv:null,env:null};
 const priv=document.body.classList.contains('private'),APP=priv?'내 자료':'Live Code';   // 내 자료 보기: 이 PC에서만 열리는 화면
 let S={files:[],dirs:[],last:null,viewers:0,join:'',paused:false,point:null},mt={},cur=null,curV=null,doc=null,mode='text',recent={},follow=true,
     fs=+store.get('fs',14)||14,sw=+store.get('sw',280)||280,wrap=flag('wrap',0),showChg=flag('chg',1),mdPrev=flag('mdp',priv),
-    q='',hits=null,qTimer=0,qSeq=0,pillPath=null,started=false,copySrc='',loadSeq=0,srcOnce=false,popFor=null,closed,
+    q='',hits=null,qTimer=0,qSeq=0,pillPath=null,started=false,copySrc='',copyUnit=0,loadSeq=0,srcOnce=false,popFor=null,closed,
     isAdmin=false,myName=store.get('name',null),es=null,pending=null,ptrDown=false,kickT=0;
 try{closed=new Set(JSON.parse(store.get('closed','[]')))}catch(e){closed=new Set()}
 let cid=store.get('cid','');if(!cid){cid=Math.random().toString(36).slice(2)+Date.now().toString(36);store.set('cid',cid)}
@@ -1783,20 +1783,26 @@ function fmt(ms,full){
 function setFs(n){fs=Math.min(28,Math.max(10,n));const r=document.documentElement.style;r.setProperty('--fs',fs+'px');r.setProperty('--lh',Math.round(fs*1.55)+'px');store.set('fs',fs);$('fsv').textContent=fs}
 function setSw(n){sw=Math.min(Math.max(180,n),Math.max(240,innerWidth*.6));document.documentElement.style.setProperty('--sw',sw+'px')}
 function setTheme(t){document.documentElement.dataset.theme=t;$('hl-dark').disabled=t==='light';$('hl-light').disabled=t!=='light';store.set('theme',t)}
-// 들여쓰기 폭(보기 전용). 0이면 파일에 적힌 그대로, 2·4면 그 칸 수로 다시 그린다. 복사 단추는 늘 원문을 준다
+// 들여쓰기 폭. 0이면 파일에 적힌 그대로, 2·4면 그 칸 수로 다시 그린다. 복사 단추도 보이는 칸 수로 준다(내려받기와 PlayLab 받기는 원문)
 let ind=[2,4].includes(+store.get('ind','0'))?+store.get('ind','0'):0;
 function setInd(v){ind=v;store.set('ind',String(v));document.documentElement.style.setProperty('--tab',v||4)}
-// 이 글이 몇 칸 들여쓰기인지. 2칸 단위로만 맞는 줄이 충분히 있으면 2칸, 아니면 4칸
+// 이 글이 몇 칸 들여쓰기인지. 앞줄보다 더 들어간 폭이 2칸인 줄과 4칸인 줄을 세어 많은 쪽으로 본다.
+// 줄 앞 공백의 길이만 보면 괄호 안에서 맞춰 쓴 줄(6칸, 10칸…) 때문에 4칸짜리를 2칸으로 잘못 본다
 function indUnit(text){
-  let c2=0,c4=0;
-  for(const l of text.split('\n')){const m=/^ +(?=\S)/.exec(l);if(!m)continue;const k=m[0].length;if(k%4===0)c4++;else if(k%2===0)c2++}
-  return c2&&c2>=c4*0.2?2:4;
+  let d2=0,d4=0,prev=0;
+  for(const l of text.split('\n')){
+    if(!l.trim())continue;
+    const k=/^ */.exec(l)[0].length,d=k-prev;prev=k;
+    if(d===2)d2++;else if(d===4)d4++;
+  }
+  return d2>d4?2:4;
 }
-function reind(lines,text){
-  if(!ind)return lines;
-  const unit=indUnit(text);if(unit===ind)return lines;
-  return lines.map(l=>l.replace(/^((?:<span[^>]*>)*)( +)/,(m,sp,ws)=>sp+' '.repeat(Math.floor(ws.length/unit)*ind+ws.length%unit)));
+function reSp(ws,unit){return ' '.repeat(Math.floor(ws.length/unit)*ind+ws.length%unit)}
+function reind(lines,unit){
+  if(!ind||unit===ind)return lines;
+  return lines.map(l=>l.replace(/^((?:<span[^>]*>)*)( +)/,(m,sp,ws)=>sp+reSp(ws,unit)));
 }
+function reindT(text,unit){return !ind||!unit||unit===ind?text:text.replace(/^ +/gm,ws=>reSp(ws,unit))}   // 복사할 글
 function setWrap(v){wrap=v;$('code').classList.toggle('wrap',v);store.set('wrap',v?'1':'0')}
 function setFollow(v){follow=v;$('follow').classList.toggle('on',v);if(v)hidePill()}
 function hidePill(){$('pill').style.display='none';pillPath=null}
@@ -1897,7 +1903,7 @@ function hlLines(text,lang){
 }
 function paintText(d){
   const t=d.text,ext=cur.includes('.')?cur.split('.').pop().toLowerCase():'';
-  const c=$('code'),lines=reind(hlLines(t,ext in LANG?LANG[ext]:ext),t);
+  const c=$('code'),lines=reind(hlLines(t,ext in LANG?LANG[ext]:ext),indUnit(t));
   if(lines.length>1&&t.endsWith('\n'))lines.pop();
   const n=lines.length,cls=new Array(n+1).fill('');
   if(showChg){
@@ -2015,6 +2021,7 @@ function srcBtn(el,s){
   const p=document.createElement('button');p.className='pt';p.textContent='여기';p.title='학생 화면을 이 셀로 옮기고 강조합니다';
   el._src=s;el.append(b,p);
 }
+let nbUnit=4;      // 노트북 전체의 코드 셀을 보고 정한 들여쓰기 칸 수. 셀마다 따로 보면 짧은 셀에서 틀린다
 function makeCell(c,lang){
   const el=document.createElement('div');el.dataset.h=c.h;
   if(c.t==='md'){
@@ -2023,8 +2030,8 @@ function makeCell(c,lang){
     const h=mdHtml(s);
     el._base='cell md';el.innerHTML=h===null?'<pre class="plain">'+esc(c.s)+'</pre>':h;polish(el);srcBtn(el,c.s);
   }else if(c.t==='code'){
-    el._base='cell code';el._src=c.s;
-    el.innerHTML=`<div class="cnt" title="${c.n==null?'':'실행 순서 '+c.n}">[${c.n==null?' ':c.n}]</div><div class="cbody"><div class="src"><button class="cc">복사</button><pre><code class="ls">${reind(hlLines(c.s,lang),c.s).map(l=>`<div class="l">${l}\n</div>`).join('')}</code></pre></div>${outputs(c.o||[])}</div>`;
+    el._base='cell code';el._src=c.s;el._u=nbUnit;
+    el.innerHTML=`<div class="cnt" title="${c.n==null?'':'실행 순서 '+c.n}">[${c.n==null?' ':c.n}]</div><div class="cbody"><div class="src"><button class="cc">복사</button><pre><code class="ls">${reind(hlLines(c.s,lang),nbUnit).map(l=>`<div class="l">${l}\n</div>`).join('')}</code></pre></div>${outputs(c.o||[])}</div>`;
     polish(el);
   }else{el._base='cell md';el.innerHTML='<pre class="plain">'+esc(c.s)+'</pre>';srcBtn(el,c.s)}
   return el;
@@ -2043,9 +2050,11 @@ function markLines(el,c){
 // 내용이 그대로인 셀은 화면에 있던 것을 다시 쓴다. 바뀐 셀만 새로 그린다
 function renderNb(d){
   const nb=$('nb'),pool=new Map();
+  nbUnit=indUnit(d.cells.filter(c=>c.t==='code').map(c=>c.s).join('\n'));
   for(const el of nb.children){const h=el.dataset.h;if(h){if(!pool.has(h))pool.set(h,[]);pool.get(h).push(el)}}
   const els=d.cells.map((c,i)=>{
-    const same=pool.get(c.h),el=(same&&same.shift())||makeCell(c,d.lang);
+    const same=pool.get(c.h);let el=same&&same.shift();
+    if(!el||(ind&&el._u!==undefined&&el._u!==nbUnit))el=makeCell(c,d.lang);     // 칸 수 판단이 바뀌었으면 다시 그린다
     el.dataset.c=i+1;el.className=el._base+(showChg&&c.c?(c.c===1&&c.cl?' chgl':' chg'+c.c):'');
     markLines(el,c);
     return el;
@@ -2120,11 +2129,11 @@ async function render(){
     await Promise.all([mdLibs(),needsMath(d,isMd)?mathLib():0]);
     if(d!==doc)return;
     mode='nb';$('code').style.display='none';$('nb').style.display='block';
-    if(d.kind==='nb'){renderNb(d);copySrc=d.cells.filter(c=>c.t==='code').map(c=>c.s).join('\n\n')}
-    else{renderMd(d);copySrc=d.text}
+    if(d.kind==='nb'){renderNb(d);copySrc=d.cells.filter(c=>c.t==='code').map(c=>reindT(c.s,nbUnit)).join('\n\n');copyUnit=0}
+    else{renderMd(d);copySrc=d.text;copyUnit=0}
   }else{
     mode=d.kind==='diff'?'diff':'text';$('nb').style.display='none';$('code').style.display='block';
-    if(d.kind==='diff'){paintDiff(d);copySrc=''}else{paintText(d);copySrc=d.text}
+    if(d.kind==='diff'){paintDiff(d);copySrc=''}else{paintText(d);copySrc=d.text;copyUnit=indUnit(d.text)}
   }
   $('banner').style.display=curV?'flex':'none';
   if(d.kind==='diff')$('bantext').textContent=fmt(d.a)+' 저장본과 최신을 비교하는 중입니다. 빨강은 지워진 줄, 초록은 새로 생긴 줄입니다.';
@@ -2280,7 +2289,7 @@ function viewMenu(){
   pop($('view'),`<div class="mi" data-a="wrap">${ck(wrap)}<span>긴 줄 줄바꿈</span></div>
 <div class="mi" data-a="chg">${ck(showChg)}<span>바뀐 곳 표시</span></div>
 <div class="mi" data-a="theme">${ck(light)}<span>밝은 화면</span></div>
-<div class="mi" data-a="ind" title="코드의 들여쓰기를 몇 칸으로 보일지. 화면에서만 바뀌고 복사 단추는 원문을 줍니다">${ck(ind)}<span>들여쓰기: ${ind?ind+'칸':'원래대로'}</span></div>`+(isAdmin||priv?'':`
+<div class="mi" data-a="ind" title="코드의 들여쓰기를 몇 칸으로 보일지. 복사 단추도 이 칸 수로 줍니다. 내려받는 파일은 원문 그대로입니다">${ck(ind)}<span>들여쓰기: ${ind?ind+'칸':'원래대로'}</span></div>`+(isAdmin||priv?'':`
 <div class="mi" data-a="pt" title="강사가 '여기 보세요'를 눌렀을 때 뜨는 알림">${ck(ptSec)}<span>여기 보세요 알림: ${ptSec?ptSec+'초 뒤 숨김':'계속 보임'}</span></div>`),e=>{
     const a=(e.target.closest('[data-a]')||{dataset:{}}).dataset.a;if(!a)return;
     if(a==='wrap')setWrap(!wrap);
@@ -2442,7 +2451,7 @@ $('nb').onclick=async e=>{
   const p=e.target.closest('.pt,.cnt');
   if(p&&isAdmin)return sendPoint(+p.closest('.cell').dataset.c);
   const b=e.target.closest('.cc');if(!b)return;
-  const ok=await copyText(b.closest('.cell')._src||''),was=b._label||(b._label=b.textContent);b.textContent=ok?'복사됨':'실패';setTimeout(()=>b.textContent=was,1200);
+  const cell=b.closest('.cell'),ok=await copyText(cell._base==='cell code'?reindT(cell._src||'',nbUnit):cell._src||''),was=b._label||(b._label=b.textContent);b.textContent=ok?'복사됨':'실패';setTimeout(()=>b.textContent=was,1200);
 };
 $('code').onclick=e=>{       // 강사 화면에서 줄 번호를 누르면 학생들에게 그 줄을 가리킨다
   if(!isAdmin||mode!=='text')return;
@@ -2453,7 +2462,7 @@ $('code').onclick=e=>{       // 강사 화면에서 줄 번호를 누르면 학�
 $('nb').addEventListener('copy',copyAsSource);
 $('q').oninput=runSearch;
 $('qx').onclick=()=>{$('q').value='';runSearch();$('q').focus()};
-$('copy').onclick=async()=>{const ok=await copyText(copySrc);$('copy').textContent=ok?'복사됨':'복사 실패';setTimeout(()=>$('copy').textContent='복사',1200)};
+$('copy').onclick=async()=>{const ok=await copyText(reindT(copySrc,copyUnit));$('copy').textContent=ok?'복사됨':'복사 실패';setTimeout(()=>$('copy').textContent='복사',1200)};
 $('view').onclick=()=>{if(!toggled($('view')))viewMenu()};
 $('when').onclick=histMenu;
 $('viewers').onclick=viewerMenu;
