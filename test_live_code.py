@@ -425,6 +425,32 @@ class ServerTest(unittest.TestCase):
         send({"del": ms[-1]["id"]})
         self.assertEqual([m["id"] for m in self.get("/api/msgs")[1]["msgs"]], [m["id"] for m in ms[:-1]])
 
+    def test_56_env_files_only_when_the_teacher_turns_it_on(self):
+        names = lambda: [f[0] for f in self.get("/api/state")[1]["files"]]
+        self.assertEqual(self.get("/api/env", body={"on": True})[0], 403)                 # 학생은 켤 수 없다
+        self.assertFalse(self.get("/api/state")[1]["env"])
+        (self.root / "id.pem").write_text("KEY", encoding="utf-8")
+        self.assertEqual(self.get("/api/env", admin=True, body={"on": True})[1], {"env": True})
+        self.wait(lambda: ".env" in names(), ".env가 목록에 나오지 않음")
+        self.assertEqual(self.doc(".env")["text"], "SECRET=1")
+        self.assertEqual(self.get("/api/raw?path=.env")[1], b"SECRET=1")
+        self.assertNotIn("id.pem", names())                                                 # 키 파일은 켜도 빠진다
+        self.assertEqual(self.get("/api/raw?path=id.pem")[0], 404)
+        self.get("/api/point", admin=True, body={"path": ".env", "n": 1})
+        self.get("/api/pause", admin=True, body={"on": True})                             # 멈춘 중에 꺼도 바로 빠져야 한다
+        self.assertEqual(self.get("/api/env", admin=True, body={"on": False})[1], {"env": False})
+        st = self.get("/api/state")[1]
+        self.assertNotIn(".env", [f[0] for f in st["files"]])
+        self.assertIsNone(st["point"])
+        self.assertEqual(self.get("/api/doc?path=.env")[0], 404)
+        self.assertEqual(self.get("/api/history?path=.env")[1]["versions"], [])
+        self.get("/api/pause", admin=True, body={"on": False})
+        self.assertEqual(self.get("/api/raw?path=.env")[0], 404)
+        time.sleep(1)
+        self.assertNotIn(".env", names())
+        for f in self.data.rglob("journal.jsonl"):                                          # 내용을 디스크에 남기지 않는다
+            self.assertNotIn("SECRET=1", f.read_text(encoding="utf-8"))
+
     def test_6_notebook_cell_lines(self):
         self.wait(lambda: self.doc("nb.ipynb")["cells"], "노트북을 읽지 못했습니다")
         self.write(notebook([("markdown", "# 제목"), ("code", "x = 1\ny = 2")]), "nb.ipynb")

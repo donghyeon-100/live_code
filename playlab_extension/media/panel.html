@@ -53,6 +53,8 @@ label.chk{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;
     <div class="r"><button id="hcopy">주소 복사</button><button id="hpause" title="멈춘 동안에는 저장해도 학생 화면이 바뀌지 않습니다">일시정지</button><button id="hstop">공유 중지</button></div>
     <div class="r"><span id="hview" class="mut" style="flex:1"></span><button id="hresume" title="웹의 강사 화면을 편집기 탭으로 엽니다(저장 이력, QR 등)">강사 화면 탭</button></div>
     <div id="hnames"></div>
+    <label class="chk" title="보통은 꺼 둡니다. 키·인증서 파일은 켜도 보이지 않습니다"><input type="checkbox" id="henv">.env 파일도 학생에게 보이기</label>
+    <div id="henvW" class="mut" style="display:none;color:var(--warn)">.env의 내용이 학생 모두에게 보입니다. 실제 키가 들어 있지 않은지 확인하세요. <button class="link" id="henvGo">켜기</button> <button class="link" id="henvNo">취소</button></div>
 
     <h2>여기 보세요</h2>
     <div class="mut">편집기에 열린 파일: <span id="hfile"></span></div>
@@ -130,6 +132,7 @@ function paintHost(m){
     $('hpt').textContent=m.point?`보내는 중: ${m.point.path} ${m.point.n}${/\.ipynb$/i.test(m.point.path)?'번째 셀':'줄'}`:'';
     $('hclear').style.display=m.point?'':'none';
     $('hfollow').checked=!!m.follow;
+    if($('henvW').style.display==='none')$('henv').checked=!!m.env;
     $('hbarL').style.display=m.barOk?'':'none';$('hbar').checked=!!m.bar;
     hPoll=setInterval(()=>send({t:'host'}),3000);return}
   const top=(m.folder||'').split(/[\\/]/).pop(),dirs=m.dirs||[],sel=$('hdir'),was=sel.dataset.f===m.folder?sel.value:null;
@@ -151,6 +154,10 @@ $('hpoint').onclick=()=>{note('');send({t:'hostPoint'})};
 $('hlineGo').onclick=()=>{const n=Math.floor(+$('hline').value);if(!(n>0)){note('번호를 적어 주세요','err');return}note('');send({t:'hostPoint',n})};
 $('hline').onkeydown=e=>{if(e.key==='Enter')$('hlineGo').click()};
 $('hclear').onclick=()=>send({t:'hostPoint',clear:true});
+// .env 공유는 한 번 더 물어보고 켠다. 끄는 것은 바로
+$('henv').onchange=()=>{if($('henv').checked)$('henvW').style.display='block';else{$('henvW').style.display='none';send({t:'hostEnv',on:false})}};
+$('henvGo').onclick=()=>{$('henvW').style.display='none';send({t:'hostEnv',on:true})};
+$('henvNo').onclick=()=>{$('henvW').style.display='none';$('henv').checked=false};
 $('hfollow').onchange=()=>send({t:'hostFollow',on:$('hfollow').checked});
 $('hbar').onchange=()=>send({t:'hostBar',on:$('hbar').checked});
 // 종류를 고르지 않으면 내용을 보고 정한다(웹 화면의 guessKind와 같은 규칙)

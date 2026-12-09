@@ -318,7 +318,7 @@ function activate(context) {
     if (!host) return post({ t: "host", on: false, folder: folderPath(), dirs: shareDirs(), pick: context.globalState.get(pickKey(), null), want: context.globalState.get("hostPort", 8000) });
     const [s, st, vw] = await Promise.all([hostGet("/api/status"), hostGet("/api/state"), hostGet("/api/viewers").catch(() => ({ viewers: [] }))]);
     barStart();
-    post({ t: "host", on: true, folder: host.root, port: host.port, join: s.join, viewers: s.viewers, paused: s.paused, files: s.files,
+    post({ t: "host", on: true, folder: host.root, port: host.port, join: s.join, viewers: s.viewers, paused: s.paused, files: s.files, env: !!s.env,
       names: (vw.viewers || []).map((v) => String(v.name || v.ip || "이름 없음")).slice(0, 100), point: st.point || null,
       file: activeRel(), follow: !!context.globalState.get("follow", false), bar: !!bar, barOk: fs.existsSync(barFile()) });
   }
@@ -529,6 +529,10 @@ function activate(context) {
         else if (host && (await mine())) {                    // 아래는 공유 중일 때만
           let done = "";
           if (m.t === "hostPause") await hostPost("/api/pause", { on: !!m.on });
+          else if (m.t === "hostEnv") {                       // .env 파일도 보일지. 서버를 다시 띄우면 꺼진다
+            const r = await hostPost("/api/env", { on: !!m.on });
+            done = r.env ? ".env 파일을 학생에게 보입니다" : ".env 파일을 숨겼습니다";
+          }
           else if (m.t === "hostPoint") done = await sendPoint(m);
           else if (m.t === "hostMsg") done = await sendMsg(m);
           else if (m.t === "hostFollow") await context.globalState.update("follow", !!m.on);

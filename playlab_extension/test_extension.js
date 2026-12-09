@@ -163,6 +163,8 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     const stNow = async () => (await tab("/api/state")).j;
     await handler({ t: "hostPause", on: true }); ok((await status(hp)).paused === true && (await hostOn()).paused === true, "강사: 옆 막대에서 일시정지");
     await handler({ t: "hostPause", on: false }); ok((await status(hp)).paused === false, "강사: 옆 막대에서 공유 재개");
+    await handler({ t: "hostEnv", on: true }); ok((await status(hp)).env === true && (await hostOn()).env === true, "강사: 옆 막대에서 .env 공유 켬");
+    await handler({ t: "hostEnv", on: false }); ok((await status(hp)).env === false && (await hostOn()).env === false, "강사: 옆 막대에서 .env 공유 끔");
     let e1 = await next("error", () => handler({ t: "hostPoint" })); ok(/파일을 먼저/.test(e1.message), "강사: 열린 파일이 없으면 여기 보세요를 보내지 않음");
     fs.writeFileSync(path.join(ws, "02_shared", "day1", "a.py"), "import os\n\ndef f(x):\n    y = x + 1\n    return y\n\nprint(f(1))\n");
     fs.writeFileSync(path.join(ws, "02_shared", "day1", "n.ipynb"), JSON.stringify({ cells: [{ cell_type: "markdown", metadata: {}, source: ["# 제목\n", "설명"] }, { cell_type: "code", metadata: {}, source: "a = 1\nb = 2", outputs: [], execution_count: null }, { cell_type: "code", metadata: {}, source: ["c = a + b\n", "print(c)"], outputs: [], execution_count: null }], metadata: {}, nbformat: 4, nbformat_minor: 5 }));

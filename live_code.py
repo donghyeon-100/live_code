@@ -136,6 +136,7 @@ ADMIN = ""                       # 강사만 아는 값. 일시정지, "여기 �
 PRIVATE = False                  # 내 자료 보기: 이 PC의 브라우저에서만 열린다. 학생에게는 닿지 않는다
 PRIV_PORT = 8790                 # 내 자료 보기의 기본 포트. 학생 공유(8000)와 겹치지 않게 멀리 둔다
 DATA_DIR = None                  # 라이브러리와 저장 이력을 두는 곳
+SHARE_ENV = False                # .env 파일도 보일지. 강사가 켤 때만 켜지고, 서버를 다시 띄우면 꺼진다
 HIST_DIR = None                  # 이 공유 폴더의 저장 이력. None이면 디스크에 남기지 않는다
 state = {"version": 0, "files": {}, "dirs": [], "last": None, "vseq": 0,
          "paused": False, "point": None, "offline": False, "mseq": 0}
@@ -168,8 +169,14 @@ zip_trash = []
 
 # ---------------------------------------------------------------- 파일 감시
 
+def is_env(name: str) -> bool:
+    return name.startswith(".env")
+
+
 def name_ok(name: str) -> bool:
-    if name in EXCLUDE_NAMES or name.startswith(".env"):
+    if is_env(name):             # 강사가 켰을 때만 보인다(share_env). 키·인증서 파일은 켜도 빠진다
+        return SHARE_ENV
+    if name in EXCLUDE_NAMES:
         return False
     return os.path.splitext(name)[1].lower() not in EXCLUDE_SUFFIX
 
@@ -223,7 +230,10 @@ def watcher():
         if state["paused"]:      # 일시정지 중에는 디스크를 보지 않는다. 풀리면 그동안의 변경이 한꺼번에 나간다
             continue
         t0 = time.perf_counter()
+        env = SHARE_ENV
         files, dirs = scan()
+        if env != SHARE_ENV:     # 훑는 사이에 .env 공유가 바뀌었다. 옛 규칙으로 본 것은 버린다
+            continue
         # 폴더가 커서 훑는 데 오래 걸리면 그만큼 천천히 돈다
         interval = min(3.0, max(base, (time.perf_counter() - t0) * 10))
         with cond:
@@ -250,7 +260,7 @@ def watcher():
             continue
         changed.sort(key=lambda k: files[k][0])
         with cond:
-            if state["paused"]:  # 훑는 사이에 멈춤이 걸렸으면 내보내지 않는다
+            if state["paused"] or env != SHARE_ENV:  # 훑는 사이에 멈춤이 걸렸거나 .env 공유가 바뀌었으면 내보내지 않는다
                 continue
             structure = files.keys() != old.keys() or dirs != old_dirs
             state["files"], state["dirs"] = files, dirs
@@ -259,6 +269,27 @@ def watcher():
                 state["last"] = changed[-1]
             log.append((state["version"], [(k, files[k][0] // 1_000_000) for k in changed], structure))
             cond.notify_all()
+
+
+def share_env(on: bool):
+    """.env 파일을 학생에게 보일지 바꾼다. 끄면 목록에서 바로 빼고, 읽어 둔 내용도 버린다."""
+    global SHARE_ENV, hist_bytes
+    with cond:
+        SHARE_ENV = bool(on)
+        gone = [] if SHARE_ENV else [k for k in state["files"] if is_env(k.rsplit("/", 1)[-1])]
+        if gone:
+            state["files"] = {k: v for k, v in state["files"].items() if k not in gone}
+            state["version"] += 1
+            if state["last"] in gone:
+                state["last"] = None
+            if state["point"] and state["point"]["path"] in gone:
+                state["point"] = None
+            log.append((state["version"], [], True))
+        bump()
+    if not SHARE_ENV:
+        with hist_lock:
+            for k in [k for k in hist if is_env(k.rsplit("/", 1)[-1])]:
+                hist_bytes -= sum(v.size for v in hist.pop(k))
 
 
 def warm(files):
@@ -787,7 +818,7 @@ def search(q: str):
 def journal_write(op, rel, ver):
     """저장본 하나를 이력 파일 끝에 적는다. hist_lock을 잡은 채로 부른다."""
     global journal_bytes
-    if journal is None:
+    if journal is None or is_env(rel.rsplit("/", 1)[-1]):     # .env의 내용은 디스크에 남기지 않는다
         return
     line = json.dumps(dict(ver.record(), op=op, rel=rel), ensure_ascii=False) + "\n"
     try:
@@ -812,6 +843,8 @@ def journal_compact():
             n = 0
             with open(tmp, "w", encoding="utf-8") as f:
                 for rel, vs in hist.items():
+                    if is_env(rel.rsplit("/", 1)[-1]):
+                        continue
                     for v in vs:
                         n += f.write(json.dumps(dict(v.record(), op="a", rel=rel), ensure_ascii=False) + "\n")
             os.replace(tmp, path)
@@ -1121,7 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
                         "files": [[k, v[0] // 1_000_000] for k, v in sorted(state["files"].items())],
                         "dirs": state["dirs"], "last": state["last"], "viewers": len(viewers),
                         "paused": state["paused"], "point": state["point"], "private": PRIVATE,
-                        "mseq": state["mseq"], "ver": VERSION}
+                        "mseq": state["mseq"], "ver": VERSION, "env": SHARE_ENV}
             return self.send_json(body)
         if route == "/api/status":   # 실행 창(live_code_app.pyw)이 1초마다 묻는다
             with cond:
@@ -1130,7 +1163,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = {"root": ROOT.name, "join": JOIN_URL, "viewers": len(viewers),
                         "files": len(state["files"]), "last": last, "paused": state["paused"],
                         "offline": state["offline"], "saved": HIST_DIR is not None,
-                        "last_ms": sig[0] // 1_000_000 if sig else None, "private": PRIVATE, "ver": VERSION}
+                        "last_ms": sig[0] // 1_000_000 if sig else None, "private": PRIVATE, "ver": VERSION,
+                        "env": SHARE_ENV}
             if PRIVATE:
                 body["path"] = str(ROOT)
             if self.is_admin():
@@ -1208,6 +1242,9 @@ class Handler(BaseHTTPRequestHandler):
                 state["paused"] = bool(body.get("on"))
                 bump()
             return self.send_json({"paused": state["paused"]})
+        if route == "/api/env" and not PRIVATE:
+            share_env(bool(body.get("on")))
+            return self.send_json({"env": SHARE_ENV})
         if route == "/api/point":
             rel, n = body.get("path"), body.get("n")
             with cond:
@@ -1382,7 +1419,8 @@ class Handler(BaseHTTPRequestHandler):
                         seen = v
                     if state["vseq"] != vseen:
                         vseen = state["vseq"]
-                        msg.update(viewers=len(viewers), paused=state["paused"], point=state["point"], mseq=state["mseq"])
+                        msg.update(viewers=len(viewers), paused=state["paused"], point=state["point"], mseq=state["mseq"],
+                                   env=SHARE_ENV)
                 # 학생이 탭을 닫았는지 본다. 읽을 것이 있는데 비어 있으면 끊긴 연결이다
                 if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1024):
                     return
@@ -1501,7 +1539,7 @@ body.private.git #gitpull{display:inline-block}
 .gitout{max-width:300px;white-space:pre-wrap;word-break:break-all;font-family:var(--mono);font-size:11px;color:var(--mut);padding:4px 10px 6px}
 body.private{--acc:#e8a13a;--accbg:#e8a13a22;border-top:4px solid var(--acc)}
 :root[data-theme=light] body.private{--acc:#b45309;--accbg:#b453091a}
-body.private #viewers,body.private #me,body.private #join,body.private #follow,body.private #pause{display:none!important}
+body.private #viewers,body.private #me,body.private #join,body.private #follow,body.private #pause,body.private #envb{display:none!important}
 body.private #priv{display:inline-block;color:var(--acc);border:1px solid var(--acc);background:var(--accbg);border-radius:999px;padding:1px 10px;font-size:12px;font-weight:600;white-space:nowrap;flex-shrink:0}
 body.private #privnote{display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 body.private #quit,body.private #fold{display:inline-block}
@@ -1509,7 +1547,9 @@ body.private #quit,body.private #fold{display:inline-block}
 body.private .brand .name::before{content:"내 자료 · ";color:var(--acc)}
 #pchip{display:none;color:var(--warn);border:1px solid var(--warn);border-radius:999px;padding:1px 10px;font-size:12px;white-space:nowrap;flex-shrink:0}
 body.paused #pchip{display:inline-block}
-#pause{display:none}
+#pause,#envb{display:none}
+body.admin #envb{display:inline-block}
+body.env #envb{border-color:var(--bad);color:var(--bad)}
 body.admin #pause{display:inline-block}
 body.paused #pause{border-color:var(--warn);color:var(--warn)}
 #banner{display:none;align-items:center;gap:10px;padding:6px 12px;background:var(--accbg);border-bottom:1px solid var(--line);font-size:12px}
@@ -1675,6 +1715,7 @@ button.big.on{background:var(--acc);color:#fff}
     <button id="when" title="저장 이력 보기"></button>
     <button id="mdp" style="display:none" title="마크다운을 문서처럼 보기">미리보기</button>
     <button id="pause" title="학생 화면을 지금 상태로 멈춰 둡니다">일시정지</button>
+    <button id="envb" title=".env 파일을 학생에게 보일지 정합니다. 보통은 꺼 둡니다(키·인증서 파일은 켜도 보이지 않습니다)">.env 숨김</button>
     <button id="msend" title="접속한 학생 모두에게 링크, 코드, 마크다운을 팝업으로 보냅니다">팝업 메시지</button>
     <button id="follow" class="on" title="강사가 저장한 파일과 바뀐 자리로 자동 이동">강사 따라가기</button>
     <button id="view" title="줄바꿈, 바뀐 곳 표시, 화면 밝기">보기</button>
@@ -1772,6 +1813,7 @@ function renderConn(){
   $('viewers').textContent=S.viewers?'접속 '+S.viewers+'명':'';
   document.body.classList.toggle('paused',!!S.paused);
   $('pause').textContent=S.paused?'공유 재개':'일시정지';
+  document.body.classList.toggle('env',!!S.env);$('envb').textContent=S.env?'.env 공유 중':'.env 숨김';
   $('me').style.display=isAdmin?'none':'';$('me').textContent=myName||'이름 입력';
   if($('modal').style.display==='flex')$('jsub').textContent=S.viewers?'지금 '+S.viewers+'명 접속 중':'';
 }
@@ -2137,7 +2179,7 @@ async function load(path,o={}){
   renderNav();
 }
 async function getState(){
-  const keep={viewers:S.viewers,paused:S.paused,point:S.point};
+  const keep={viewers:S.viewers,paused:S.paused,point:S.point,env:S.env};
   S=Object.assign(await (await fetch('/api/state')).json(),started?keep:{});
   mt={};S.files.forEach(([p,m])=>mt[p]=m);paintVer();
 }
@@ -2198,6 +2240,7 @@ async function onEvent(d){
   let pt=false;
   if(d.viewers!=null)S.viewers=d.viewers;
   if('paused' in d)S.paused=d.paused;
+  if('env' in d)S.env=d.env;
   if('point' in d){pt=(d.point&&d.point.id)!==(S.point&&S.point.id);S.point=d.point}
   renderConn();
   if(d.v!=null)await onFiles(d);
@@ -2398,6 +2441,10 @@ $('view').onclick=()=>{if(!toggled($('view')))viewMenu()};
 $('when').onclick=histMenu;
 $('viewers').onclick=viewerMenu;
 $('pause').onclick=()=>post('/api/pause',{on:!S.paused});
+$('envb').onclick=()=>{
+  if(!S.env&&!confirm('.env 파일의 내용이 접속한 학생 모두에게 보이고 내려받기에도 들어갑니다. 실제 키나 비밀번호가 들어 있지 않은지 확인하세요. 켤까요?'))return;
+  post('/api/env',{on:!S.env});
+};
 $('dl').onclick=()=>{
   if(toggled($('dl')))return;
   if(S.paused)return pop($('dl'),'<div class="ph">일시정지 중에는 내려받을 수 없습니다</div>',()=>{});
