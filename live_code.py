@@ -1557,7 +1557,7 @@ body.paused #pause{border-color:var(--warn);color:var(--warn)}
 #banner button{height:24px}
 .codebox{flex:1;min-height:0;position:relative;display:flex}
 #scroll{flex:1;overflow:auto;position:relative}
-#code{min-width:max-content;min-height:100%;padding:12px 0;font-family:var(--mono);font-size:var(--fs);line-height:var(--lh);tab-size:4;white-space:pre;--gd:2}
+#code{min-width:max-content;min-height:100%;padding:12px 0;font-family:var(--mono);font-size:var(--fs);line-height:var(--lh);tab-size:var(--tab,4);white-space:pre;--gd:2}
 .ln{position:relative;padding-right:24px;min-height:var(--lh)}
 .ln::before{content:attr(data-n);position:sticky;left:0;display:inline-block;width:calc(var(--gd)*1ch + 28px);padding-right:12px;margin-right:4px;text-align:right;color:var(--mut);background:var(--bg);user-select:none;-webkit-user-select:none}
 #code.wrap{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -1593,11 +1593,12 @@ body.admin .cnt:hover{color:var(--acc)}
 .cbody{flex:1;min-width:0}
 .src{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:6px}
 .src pre,pre.out,pre.plain{margin:0;font-family:var(--mono);font-size:var(--fs);line-height:var(--lh);tab-size:4}
+.src pre{tab-size:var(--tab,4)}
 .src pre{padding:8px 0;overflow-x:auto;min-height:calc(var(--lh) + 16px)}
 .ls{display:block;min-width:max-content;font:inherit}
 .l{position:relative;padding:0 12px}
 .l.chg{background:var(--chg);box-shadow:inset 3px 0 var(--ok)}
-.cc,.pt{position:absolute;top:5px;right:6px;height:22px;padding:0 8px;font-size:11px;background:var(--panel);opacity:0}
+.cc,.pt{position:absolute;top:5px;right:6px;height:22px;padding:0 8px;font-size:11px;background:var(--panel);opacity:0;z-index:1}   /* 코드 줄(.l)이 위치를 잡고 있어, 올리지 않으면 첫 줄이 단추를 덮는다 */
 .src:hover .cc,.cell.md:hover>.cc,.cc:focus-visible{opacity:1}
 .cell.md{position:relative}
 .cell.md>.cc{top:0;right:0;font-family:inherit;line-height:1.5}
@@ -1782,6 +1783,20 @@ function fmt(ms,full){
 function setFs(n){fs=Math.min(28,Math.max(10,n));const r=document.documentElement.style;r.setProperty('--fs',fs+'px');r.setProperty('--lh',Math.round(fs*1.55)+'px');store.set('fs',fs);$('fsv').textContent=fs}
 function setSw(n){sw=Math.min(Math.max(180,n),Math.max(240,innerWidth*.6));document.documentElement.style.setProperty('--sw',sw+'px')}
 function setTheme(t){document.documentElement.dataset.theme=t;$('hl-dark').disabled=t==='light';$('hl-light').disabled=t!=='light';store.set('theme',t)}
+// 들여쓰기 폭(보기 전용). 0이면 파일에 적힌 그대로, 2·4면 그 칸 수로 다시 그린다. 복사 단추는 늘 원문을 준다
+let ind=[2,4].includes(+store.get('ind','0'))?+store.get('ind','0'):0;
+function setInd(v){ind=v;store.set('ind',String(v));document.documentElement.style.setProperty('--tab',v||4)}
+// 이 글이 몇 칸 들여쓰기인지. 2칸 단위로만 맞는 줄이 충분히 있으면 2칸, 아니면 4칸
+function indUnit(text){
+  let c2=0,c4=0;
+  for(const l of text.split('\n')){const m=/^ +(?=\S)/.exec(l);if(!m)continue;const k=m[0].length;if(k%4===0)c4++;else if(k%2===0)c2++}
+  return c2&&c2>=c4*0.2?2:4;
+}
+function reind(lines,text){
+  if(!ind)return lines;
+  const unit=indUnit(text);if(unit===ind)return lines;
+  return lines.map(l=>l.replace(/^((?:<span[^>]*>)*)( +)/,(m,sp,ws)=>sp+' '.repeat(Math.floor(ws.length/unit)*ind+ws.length%unit)));
+}
 function setWrap(v){wrap=v;$('code').classList.toggle('wrap',v);store.set('wrap',v?'1':'0')}
 function setFollow(v){follow=v;$('follow').classList.toggle('on',v);if(v)hidePill()}
 function hidePill(){$('pill').style.display='none';pillPath=null}
@@ -1882,7 +1897,7 @@ function hlLines(text,lang){
 }
 function paintText(d){
   const t=d.text,ext=cur.includes('.')?cur.split('.').pop().toLowerCase():'';
-  const c=$('code'),lines=hlLines(t,ext in LANG?LANG[ext]:ext);
+  const c=$('code'),lines=reind(hlLines(t,ext in LANG?LANG[ext]:ext),t);
   if(lines.length>1&&t.endsWith('\n'))lines.pop();
   const n=lines.length,cls=new Array(n+1).fill('');
   if(showChg){
@@ -2009,7 +2024,7 @@ function makeCell(c,lang){
     el._base='cell md';el.innerHTML=h===null?'<pre class="plain">'+esc(c.s)+'</pre>':h;polish(el);srcBtn(el,c.s);
   }else if(c.t==='code'){
     el._base='cell code';el._src=c.s;
-    el.innerHTML=`<div class="cnt" title="${c.n==null?'':'실행 순서 '+c.n}">[${c.n==null?' ':c.n}]</div><div class="cbody"><div class="src"><button class="cc">복사</button><pre><code class="ls">${hlLines(c.s,lang).map(l=>`<div class="l">${l}\n</div>`).join('')}</code></pre></div>${outputs(c.o||[])}</div>`;
+    el.innerHTML=`<div class="cnt" title="${c.n==null?'':'실행 순서 '+c.n}">[${c.n==null?' ':c.n}]</div><div class="cbody"><div class="src"><button class="cc">복사</button><pre><code class="ls">${reind(hlLines(c.s,lang),c.s).map(l=>`<div class="l">${l}\n</div>`).join('')}</code></pre></div>${outputs(c.o||[])}</div>`;
     polish(el);
   }else{el._base='cell md';el.innerHTML='<pre class="plain">'+esc(c.s)+'</pre>';srcBtn(el,c.s)}
   return el;
@@ -2264,11 +2279,13 @@ function viewMenu(){
   const ck=v=>`<span class="ck">${v?'✓':''}</span>`,light=document.documentElement.dataset.theme==='light';
   pop($('view'),`<div class="mi" data-a="wrap">${ck(wrap)}<span>긴 줄 줄바꿈</span></div>
 <div class="mi" data-a="chg">${ck(showChg)}<span>바뀐 곳 표시</span></div>
-<div class="mi" data-a="theme">${ck(light)}<span>밝은 화면</span></div>`+(isAdmin||priv?'':`
+<div class="mi" data-a="theme">${ck(light)}<span>밝은 화면</span></div>
+<div class="mi" data-a="ind" title="코드의 들여쓰기를 몇 칸으로 보일지. 화면에서만 바뀌고 복사 단추는 원문을 줍니다">${ck(ind)}<span>들여쓰기: ${ind?ind+'칸':'원래대로'}</span></div>`+(isAdmin||priv?'':`
 <div class="mi" data-a="pt" title="강사가 '여기 보세요'를 눌렀을 때 뜨는 알림">${ck(ptSec)}<span>여기 보세요 알림: ${ptSec?ptSec+'초 뒤 숨김':'계속 보임'}</span></div>`),e=>{
     const a=(e.target.closest('[data-a]')||{dataset:{}}).dataset.a;if(!a)return;
     if(a==='wrap')setWrap(!wrap);
     else if(a==='theme')setTheme(light?'dark':'light');
+    else if(a==='ind'){setInd({0:2,2:4,4:0}[ind]);$('nb').replaceChildren();if(doc)render()}   // 누를 때마다 원래대로 → 2칸 → 4칸
     else if(a==='chg'){showChg=!showChg;store.set('chg',showChg?'1':'0');if(doc)render()}
     else if(a==='pt'){ptSec={0:10,10:30,30:0}[ptSec];store.set('ptsec',String(ptSec))}   // 누를 때마다 계속 → 10초 → 30초
     viewMenu();
@@ -2513,7 +2530,7 @@ document.addEventListener('keydown',e=>{
     else if(document.activeElement===$('q')){$('q').value='';runSearch();$('q').blur()}
   }
 });
-setFs(fs);setSw(sw);setWrap(wrap);setTheme(store.get('theme','dark'));setMOn(mOn);
+setFs(fs);setSw(sw);setWrap(wrap);setInd(ind);setTheme(store.get('theme','dark'));setMOn(mOn);
 if(innerWidth<=760)document.body.classList.add('noside');
 $('quit').onclick=async()=>{
   if(!confirm('내 자료 보기를 끝낼까요?'))return;
