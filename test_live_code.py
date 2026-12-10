@@ -736,5 +736,49 @@ class NoGitFolderTest(unittest.TestCase):
                 lc.ROOT = old
 
 
+class WithParentTest(unittest.TestCase):
+    """띄운 쪽(PlayLab 확장)이 끝나면 서버도 끝난다. 안 그러면 8000번을 계속 쥐고 있다."""
+
+    def run_server(self, tmp, **more):
+        port = free_port()
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", **more)
+        proc = subprocess.Popen(
+            [sys.executable, str(HERE / "live_code.py"), tmp, "--port", str(port), "--no-save"],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=1).read()
+                return proc
+            except OSError:
+                time.sleep(0.1)
+        proc.kill()
+        self.fail("서버가 뜨지 않았습니다")
+
+    def test_server_ends_when_the_pipe_closes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self.run_server(tmp, LIVE_CODE_WITH_PARENT="1")
+            try:
+                time.sleep(0.5)
+                self.assertIsNone(proc.poll(), "관이 열려 있는데 끝났다")
+                proc.stdin.close()
+                proc.wait(10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(10)
+
+    def test_server_stays_without_the_switch(self):
+        """실행 창이나 콘솔에서 띄운 서버는 표준 입력이 닫혀도 그대로 돈다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self.run_server(tmp)
+            try:
+                proc.stdin.close()
+                time.sleep(4)
+                self.assertIsNone(proc.poll(), "스위치가 없는데 끝났다")
+            finally:
+                proc.kill()
+                proc.wait(10)
+
+
 if __name__ == "__main__":
     unittest.main()

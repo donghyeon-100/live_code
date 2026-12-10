@@ -288,6 +288,7 @@ function activate(context) {
   const mine = async () => { try { return !!host && (await hostGet("/api/admin")).ok === true; } catch (e) { return false; } };
   const forget = async () => { host = null; child = null; await context.globalState.update("host", null); };
   function kill(pid) {
+    if (child && child.pid === pid && child.stdin) child.stdin.destroy();       // 먼저 관을 닫는다. PID로 못 끄는 손자 프로세스도 이것으로 끝난다
     try { if (WIN) spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { timeout: 5000 }); else process.kill(pid); } catch (e) { /* 이미 끝남 */ }
   }
   // 공유할 폴더 후보: 연 폴더와 그 아래 두 단계까지. 강사 자료와 공유 폴더가 한 작업 폴더에 같이 있는 일이 많아서 고르게 한다
@@ -465,12 +466,16 @@ function activate(context) {
         post({ t: "hostWait", port });
         const args = [...pre, file, root, "--port", String(port)];
         if (process.env.LIVE_CODE_EXT_DATA) args.push("--data-dir", process.env.LIVE_CODE_EXT_DATA);   // 시험할 때만
-        const p = spawn(cmd, args, { cwd: root, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
-          env: { ...process.env, LIVE_CODE_ADMIN: token, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" } });
+        // 표준 입력에 관을 꽂아 둔다. PlayLab이 어떻게 끝나든 관이 닫히면 서버가 스스로 끝난다(live_code.py의 with_parent).
+        // Windows에서는 uv를 PID로 꺼도 그 아래 python이 남아 포트를 쥐고 있었다
+        const p = spawn(cmd, args, { cwd: root, windowsHide: true, stdio: ["pipe", "ignore", "pipe"],
+          env: { ...process.env, LIVE_CODE_ADMIN: token, LIVE_CODE_WITH_PARENT: "1", PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" } });
         let err = "", gone = false;
         p.stderr.setEncoding("utf8"); p.stderr.on("data", (c) => { err = (err + c).slice(-2000); });
+        p.stdin.on("error", () => {});
         p.on("error", (e) => { gone = true; err += e.message; });
-        p.on("exit", () => { gone = true; if (child === p) { child = null; lost().catch(() => {}); } });
+        p.on("exit", () => { gone = true; p.stdin.destroy();   // uv만 끝나고 python이 남았으면 관을 닫아 같이 끝낸다
+          if (child === p) { child = null; lost().catch(() => {}); } });
         host = { pid: p.pid, port, token, root };
         let up = false;
         for (let i = 0; i < 150 && !gone && !up; i++) { await new Promise((r) => setTimeout(r, 200)); up = await mine(); }   // uv가 Python을 처음 받는 PC는 오래 걸린다

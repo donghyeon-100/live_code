@@ -2807,10 +2807,28 @@ def main(argv=None):
     if a.open:
         import webbrowser
         webbrowser.open(f"http://localhost:{port}/#admin={ADMIN}")
+    if os.environ.get("LIVE_CODE_WITH_PARENT") == "1":
+        threading.Thread(target=with_parent, args=(server,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+
+
+def with_parent(server):
+    """띄운 쪽(PlayLab 확장)이 끝나면 같이 끝난다. 띄운 쪽이 표준 입력에 관을 꽂아 두고, 그쪽이 어떻게 끝나든
+    (강제 종료 포함) 관이 닫히면 여기서 읽기가 끝난다. Windows에서는 uv를 PID로 꺼도 그 아래 python이 남아서
+    8000번을 계속 쥐고 있었다. LIVE_CODE_WITH_PARENT=1일 때만 쓴다(표준 입력이 비어 있으면 바로 끝나 버리므로)."""
+    import sys
+    try:
+        while sys.stdin.buffer.read(4096):
+            pass
+    except Exception:
+        return                                   # 표준 입력이 없다. 지켜볼 수 없으니 그냥 둔다
+    t = threading.Timer(3, os._exit, (0,))       # 열려 있는 연결 때문에 안 끝나면 그냥 끝낸다
+    t.daemon = True
+    t.start()
+    server.shutdown()
 
 
 def serve_private(a, port: int):
