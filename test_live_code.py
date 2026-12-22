@@ -451,6 +451,25 @@ class ServerTest(unittest.TestCase):
         for f in self.data.rglob("journal.jsonl"):                                          # 내용을 디스크에 남기지 않는다
             self.assertNotIn("SECRET=1", f.read_text(encoding="utf-8"))
 
+    def test_56_folder_zip(self):
+        import io
+        import zipfile
+        d = self.root / "src" / "하위 폴더"
+        d.mkdir()
+        (d / "x.py").write_text("x = 1\n", encoding="utf-8")
+        (d / "secrets.json").write_text("{}", encoding="utf-8")
+        (self.root / "src2").mkdir()
+        (self.root / "src2" / "no.py").write_text("n = 1\n", encoding="utf-8")
+        names = lambda q: sorted(zipfile.ZipFile(io.BytesIO(self.get("/api/dirzip?dir=" + urllib.request.quote(q))[1])).namelist())
+        self.wait(lambda: {"src/하위 폴더/x.py", "src2/no.py"} <= {f[0] for f in self.get("/api/state")[1]["files"]}, "새 폴더가 안 보입니다")
+        self.assertEqual(names("src"), ["src/app.py", "src/하위 폴더/x.py"])     # 이름이 비슷한 src2와 빠지는 파일은 없다
+        self.assertEqual(names("src/하위 폴더"), ["하위 폴더/x.py"])
+        for bad in ("", "/", "..", "src/..", "nope", "src/app.py"):
+            self.assertEqual(self.get("/api/dirzip?dir=" + bad)[0], 404, bad)
+        self.get("/api/pause", admin=True, body={"on": True})
+        self.assertEqual(self.get("/api/dirzip?dir=src")[0], 423)
+        self.get("/api/pause", admin=True, body={"on": False})
+
     def test_6_notebook_cell_lines(self):
         self.wait(lambda: self.doc("nb.ipynb")["cells"], "노트북을 읽지 못했습니다")
         self.write(notebook([("markdown", "# 제목"), ("code", "x = 1\ny = 2")]), "nb.ipynb")

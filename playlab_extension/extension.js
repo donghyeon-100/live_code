@@ -110,6 +110,7 @@ function activate(context) {
         return reply(res, 200, { was: r.was, backup: r.backup || "" });
       }
       if (name === "saveAll") return reply(res, 200, await saveAll());
+      if (name === "saveDir") return reply(res, 200, await saveAll(String(m.dir || "").replace(/^\/+|\/+$/g, "") || "/"));
       if (name === "copy") { await vscode.env.clipboard.writeText(String(m.text || "")); return reply(res, 200, {}); }
       if (name === "bye") { reply(res, 200, {}); return disconnect(); }
       if (name === "stop") {                                 // 공유 중지는 강사용에서, 내 공유를 보고 있을 때만
@@ -237,10 +238,12 @@ function activate(context) {
     return { p, was, backup: backup && path.relative(root, backup).split(path.sep).join("/") };
   }
 
-  async function saveAll() {
+  // dir을 주면 그 폴더(하위 포함)만 받는다. 실습 폴더의 같은 경로에 쓴다
+  async function saveAll(dir) {
     if (isMine()) throw new Error("내가 공유하는 폴더입니다. 받을 필요가 없습니다");
     const when = stamp(), n = { none: 0, diff: 0, same: 0, fail: 0 };
-    const files = (await json("/api/state")).files.map((f) => f[0]);
+    const files = (await json("/api/state")).files.map((f) => f[0]).filter((f) => !dir || f.startsWith(dir + "/"));
+    if (dir && !files.length) throw new Error("받을 파일이 없는 폴더입니다");
     for (const f of files) { try { n[(await save(f, when)).was]++; } catch (e) { n.fail++; } }
     return { n, total: files.length, backup: n.diff ? BACKUP + "/" + when : "" };
   }

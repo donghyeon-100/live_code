@@ -114,6 +114,12 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     fs.writeFileSync(path.join(ws, "note.md"), "내 메모\n");
     const all = (await lc("saveAll", {})).j;
     ok(all.n.none === 1 && all.n.diff === 1 && all.n.same === 1 && all.n.fail === 0 && fs.existsSync(path.join(ws, all.backup, "note.md")) && fs.existsSync(path.join(ws, "nb.ipynb")), "전체 받기: 새로 1, 덮어씀 1, 그대로 1");
+    { // 폴더 받기: 고른 폴더의 파일만, 없는 폴더는 거절
+      const st = (await (await fetch(`http://127.0.0.1:${port}/api/state`)).json()).files.map((f) => f[0]), inDir = st.filter((f) => f.includes("/"));
+      const d = inDir.length ? inDir[0].slice(0, inDir[0].lastIndexOf("/")) : null;
+      if (d) { const r = (await lc("saveDir", { dir: d })).j; ok(r.total === st.filter((f) => f.startsWith(d + "/")).length && r.n.fail === 0, "폴더 받기: " + d + " " + r.total + "개만"); }
+      for (const bad of ["", "nope", ".."]) ok((await lc("saveDir", { dir: bad })).status === 400, "폴더 받기 거절: '" + bad + "'");
+    }
     await lc("copy", { text: "print(1)" }); ok(clip[0] === "print(1)", "복사");
     ok((await lc("stop", {})).status === 403, "학생용은 공유 중지를 받지 않음");
     await handler({ t: "browser" }); ok(opened.length === 1 && opened[0] === state.server + "/", "탭 대신 브라우저로 열기");

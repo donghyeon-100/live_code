@@ -78,8 +78,13 @@ LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; 
 
 # 버전과 업데이트 내역. 새 버전을 낼 때 VERSION을 올리고 RELEASES 맨 위에 한 덩어리를 더한다.
 # 화면의 "업데이트 내역"과 GitHub 릴리즈 글(--release-notes)이 모두 이 목록에서 나온다
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 RELEASES = [
+    {"v": "1.7.0", "date": "2026-12-22", "title": "폴더 받기, 좁은 화면의 단추", "items": [
+        "폴더 하나만 받을 수 있습니다. 파일 목록의 폴더 줄 오른쪽 단추를 누르거나, 폴더를 고른 뒤 내려받기 메뉴에서 받습니다",
+        "내려받기 단추가 화면 너비와 상관없이 오른쪽 위에 늘 보입니다",
+        "화면이 좁아 자리가 없는 단추는 가려지지 않고 오른쪽 위의 점 세 개 메뉴에 모입니다",
+    ]},
     {"v": "1.6.0", "date": "2026-12-07", "title": "여기 보세요 알림을 얇게, 자동으로 숨기기", "items": [
         "여기 보세요 알림이 얇아졌습니다",
         "학생 화면의 보기 메뉴에서 알림이 10초나 30초 뒤에 사라지게 정할 수 있습니다. 줄 강조는 그대로 남습니다",
@@ -938,22 +943,28 @@ def prefetch():
     state["offline"] = all([lib_bytes(p) is not None for p in LIBS])
 
 
+def write_zip(items) -> str:
+    """(공유 폴더 기준 경로, zip 안의 이름)들을 임시 zip으로 묶는다. 공유에서 빠지는 파일은 safe_path가 거른다."""
+    fd, tmp = tempfile.mkstemp(prefix="live_code_", suffix=".zip")
+    with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel, name in items:
+            p = safe_path(rel)
+            if p is None:
+                continue
+            try:
+                z.write(p, arcname=name)
+            except (OSError, ValueError):
+                pass
+    return tmp
+
+
 def build_zip() -> str:
     with cond:
         version, files = state["version"], sorted(state["files"])
     with zip_lock:
         if zip_cache["version"] == version and zip_cache["path"] and os.path.exists(zip_cache["path"]):
             return zip_cache["path"]
-        fd, tmp = tempfile.mkstemp(prefix="live_code_", suffix=".zip")
-        with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
-            for rel in files:
-                p = safe_path(rel)
-                if p is None:
-                    continue
-                try:
-                    z.write(p, arcname=f"{ROOT.name}/{rel}")
-                except (OSError, ValueError):
-                    pass
+        tmp = write_zip((rel, f"{ROOT.name}/{rel}") for rel in files)
         if zip_cache["path"]:
             zip_trash.append(zip_cache["path"])
         zip_cache["version"], zip_cache["path"] = version, tmp
@@ -1201,6 +1212,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.raw(arg("path"))
         if route == "/api/zip":
             return self.zip()
+        if route == "/api/dirzip":     # /api/zip으로 시작하면 옛 확장이 "전체 받기"로 알아듣는다. 이름을 바꾸지 말 것
+            return self.dirzip(arg("dir"))
         if route == "/api/search":
             q = arg("q").strip()
             if len(q) < 2:
@@ -1369,12 +1382,36 @@ class Handler(BaseHTTPRequestHandler):
             f = open(build_zip(), "rb")
         except OSError:
             return self.send(500, "zip failed")
+        self.send_zip(f, ROOT.name)
+
+    def dirzip(self, d):
+        """고른 폴더 하나(하위 폴더 포함)만 zip으로 준다. 목록에 있는 파일만 담는다."""
+        if state["paused"]:
+            return self.send(423, "일시정지 중에는 내려받을 수 없습니다")
+        d = d.strip("/")
+        with cond:
+            files = sorted(f for f in state["files"] if d and f.startswith(d + "/"))
+        if not files:
+            return self.not_found()
+        name = d.rsplit("/", 1)[-1]
+        tmp = None
+        try:
+            tmp = write_zip((rel, name + rel[len(d):]) for rel in files)
+            self.send_zip(open(tmp, "rb"), name)
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def send_zip(self, f, name):
         with f:
             self.send_response(200)
             self.send_header("Content-Type", "application/zip")
             self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
             self.send_header("Cache-Control", "no-store")
-            self.send_header(*self.attach(ROOT.name + ".zip"))
+            self.send_header(*self.attach(name + ".zip"))
             self.end_headers()
             while True:
                 chunk = f.read(1 << 16)
@@ -1503,6 +1540,12 @@ body.admin #viewers{cursor:pointer;text-decoration:underline dotted}
 .row .car{width:14px;text-align:center;color:var(--mut);font-size:10px;flex-shrink:0}
 .row .nm{overflow:hidden;text-overflow:ellipsis}
 .row.dir .nm{font-weight:600}
+.row.sel{box-shadow:inset 2px 0 var(--acc)}
+.dz{margin-left:auto;display:none;align-items:center;justify-content:center;width:24px;height:22px;border-radius:5px;color:var(--mut);flex-shrink:0}
+.dz:hover{background:var(--accbg);color:var(--acc)}
+.row.dir:hover .dz,.row.sel .dz,.dz:focus-visible{display:inline-flex}
+.row .new+.dz{margin-left:0}
+body.paused .dz{display:none!important}
 .row .new{width:6px;height:6px;border-radius:50%;background:var(--ok);margin-left:auto;flex-shrink:0}
 .sec{padding:10px 12px 4px;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
 .hitf{padding:6px 12px 2px;font-family:var(--mono);font-size:12px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1521,6 +1564,9 @@ header::-webkit-scrollbar{display:none}
 .fsg b{min-width:22px;text-align:center;font-weight:400;color:var(--mut);font-size:12px}
 #mbox{position:relative;width:32px;padding:0;display:inline-flex;align-items:center;justify-content:center}
 #mcount{position:absolute;top:-1px;right:-4px;min-width:15px;height:15px;border-radius:8px;background:var(--bad);color:#fff;font-size:10px;line-height:15px;padding:0 3px;display:none;font-weight:700}
+.ov{display:none!important}
+#more{display:none;width:30px;padding:0;font-weight:700}
+#dl{display:inline-flex;align-items:center;gap:5px}
 #mbox.ring{animation:ring .5s 4}
 @keyframes ring{0%,100%{transform:rotate(0)}25%{transform:rotate(-14deg)}75%{transform:rotate(14deg)}}
 #mtog:not(.on){color:var(--mut)}
@@ -1605,7 +1651,7 @@ body.admin .cnt:hover{color:var(--acc)}
 .pt{display:none;left:8px;right:auto;top:2px;font-family:inherit;line-height:1.5}
 body.admin .cell.md>.pt{display:block}
 body.admin .cell.md:hover>.pt,.pt:focus-visible{opacity:1}
-@media (hover:none){.cc,.pt{opacity:1}}
+@media (hover:none){.cc,.pt{opacity:1}.dz{display:inline-flex}}
 .out{padding:6px 12px;overflow:auto;max-height:420px}
 pre.out,pre.plain{white-space:pre-wrap;word-break:break-word}
 .out.err{color:var(--bad)}
@@ -1692,10 +1738,11 @@ button.big.on{background:var(--acc);color:#fff}
 .mi .mprev{max-width:340px;overflow:hidden;text-overflow:ellipsis}
 .mi b.new{color:var(--bad);font-size:10px}
 @media (max-width:760px){
-  aside{position:absolute;z-index:10;top:0;bottom:0;left:0;width:86%;box-shadow:0 0 40px #000a}
+  aside{position:absolute;z-index:10;top:0;bottom:0;left:0;width:min(62%,280px);box-shadow:0 0 24px #0008}
   #grip{display:none}
-  body:not(.noside) #shade{display:block;position:fixed;inset:0;z-index:9;background:#0008}
-  .hidesm,.dirp{display:none}
+  body:not(.noside) #shade{display:block;position:fixed;inset:0;z-index:9;background:#0003}
+  .dirp,#dl span{display:none}
+  #dl{width:32px;padding:0;justify-content:center}
   #nb{padding:12px 10px 80px}.cnt{display:none}.cell.md{padding-left:8px}
 }
 </style></head><body>
@@ -1721,8 +1768,9 @@ button.big.on{background:var(--acc);color:#fff}
     <button id="follow" class="on" title="강사가 저장한 파일과 바뀐 자리로 자동 이동">강사 따라가기</button>
     <button id="view" title="줄바꿈, 바뀐 곳 표시, 화면 밝기">보기</button>
     <button id="copy">복사</button>
-    <button id="dl" class="hidesm" title="파일이나 폴더 전체를 내려받기">내려받기</button>
     <div id="pin">
+      <button id="more" title="자리가 없어 안 보이는 단추들" aria-label="단추 더 보기">⋯</button>
+      <button id="dl" title="파일, 고른 폴더, 전체를 내려받기" aria-label="내려받기"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13.5h11"/></svg><span>내려받기</span></button>
       <button id="mtog" class="on">팝업 켬</button>
       <button id="mbox" title="받은 팝업 메시지" aria-label="받은 팝업 메시지"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11V7a4 4 0 0 1 8 0v4l1.2 1.5H2.8L4 11zM6.5 14a1.6 1.6 0 0 0 3 0"/></svg><b id="mcount"></b></button>
       <span class="fsg"><button id="fsm" title="글자 작게" aria-label="글자 작게">A-</button><b id="fsv"></b><button id="fsp" title="글자 크게" aria-label="글자 크게">A+</button></span>
@@ -1813,12 +1861,42 @@ function collapseAll(){S.dirs.forEach(d=>closed.add(d));saveClosed();renderNav()
 
 function pop(btn,html,onclick){
   const p=$('pop');p.innerHTML=html;p.style.display='block';popFor=btn;p.onclick=onclick;
-  const r=btn.getBoundingClientRect();
+  const r=(btn.classList.contains('ov')?$('more'):btn).getBoundingClientRect();     // ⋯ 메뉴에 들어간 단추면 ⋯ 아래에 연다
   p.style.top=Math.min(r.bottom+6,innerHeight-p.offsetHeight-8)+'px';
   p.style.left=Math.max(8,Math.min(r.left,innerWidth-p.offsetWidth-8))+'px';
 }
 function closePop(){$('pop').style.display='none';popFor=null}
 const toggled=btn=>{if(popFor===btn){closePop();return true}return false};
+
+// 머리줄이 좁으면 덜 급한 단추부터 ⋯ 메뉴로 옮긴다. 가려져서 못 찾는 단추가 없게 하려는 것이다
+const HEAD=['when','view','envb','mtog','follow','mdp','pause','msend','copy'];
+function fitHead(){
+  const h=document.querySelector('header'),more=$('more');
+  HEAD.forEach(i=>$(i).classList.remove('ov'));more.style.display='none';
+  for(const i of HEAD){
+    if(h.scrollWidth<=h.clientWidth)break;
+    if(getComputedStyle($(i)).display==='none')continue;
+    more.style.display='inline-block';$(i).classList.add('ov');
+  }
+  headMo.takeRecords();
+}
+const headMo=new MutationObserver(fitHead);
+function moreMenu(){
+  if(toggled($('more')))return;
+  pop($('more'),HEAD.filter(i=>$(i).classList.contains('ov')).reverse().map(i=>`<div class="mi" data-h="${i}" title="${esc($(i).title)}"><b class="ck">${$(i).classList.contains('on')?'✓':''}</b><span>${esc($(i).textContent.replace(' ▾',''))}</span></div>`).join(''),async e=>{
+    const m=e.target.closest('[data-h]');if(!m)return;
+    if(m.dataset.h==='copy'){m.querySelector('span').textContent=await doCopy()?'복사됨':'복사 실패';return setTimeout(()=>{if(popFor===$('more'))closePop()},900)}
+    closePop();$(m.dataset.h).click();
+  });
+}
+// 받을 폴더: 목록에서 마지막으로 누른 폴더, 없으면 보고 있는 파일이 든 폴더. 맨 위면 빈 글이다
+let selDir=null;
+const dirOf=p=>p&&p.includes('/')?p.slice(0,p.lastIndexOf('/')):'';
+function pickedDir(){
+  const d=selDir!==null?selDir:dirOf(cur);
+  return d&&S.files.some(f=>f[0].startsWith(d+'/'))?d:'';
+}
+const DZ='<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13.5h11"/></svg>';
 
 function tree(){
   const root={d:{},f:[]};
@@ -1847,7 +1925,7 @@ function renderNav(){
   (function walk(n,prefix,depth){
     Object.keys(n.d).sort(cmp).forEach(name=>{
       const path=prefix+name,shut=closed.has(path);
-      out.push(`<div class="row dir" data-d="${esc(path)}" style="padding-left:${8+depth*14}px"><span class="car">${shut?'▸':'▾'}</span><span class="nm">${esc(name)}</span>${shut&&fresh.some(p=>p.startsWith(path+'/'))?'<span class="new"></span>':''}</div>`);
+      out.push(`<div class="row dir${path===selDir?' sel':''}" data-d="${esc(path)}" style="padding-left:${8+depth*14}px"><span class="car">${shut?'▸':'▾'}</span><span class="nm">${esc(name)}</span>${shut&&fresh.some(p=>p.startsWith(path+'/'))?'<span class="new"></span>':''}<a class="dz" href="/api/dirzip?dir=${enc(path)}" download title="이 폴더만 받기" aria-label="${esc(name)} 폴더 받기">${DZ}</a></div>`);
       if(!shut)walk(n.d[name],path+'/',depth+1);
     });
     n.f.sort(cmp).forEach(p=>{
@@ -2442,8 +2520,10 @@ function setName(v){
 }
 
 $('nav').onclick=e=>{
+  if(e.target.closest('.dz'))return;                  // 폴더 받기 링크
   const r=e.target.closest('[data-d],[data-p]');if(!r)return;
-  if(r.dataset.d!==undefined){const d=r.dataset.d;closed.has(d)?closed.delete(d):closed.add(d);saveClosed();return renderNav()}
+  if(r.dataset.d!==undefined){const d=selDir=r.dataset.d;closed.has(d)?closed.delete(d):closed.add(d);saveClosed();return renderNav()}
+  selDir=dirOf(r.dataset.p);
   setFollow(false);load(r.dataset.p,{line:+r.dataset.l||0});
   if(innerWidth<=760)document.body.classList.add('noside');
 };
@@ -2462,7 +2542,8 @@ $('code').onclick=e=>{       // 강사 화면에서 줄 번호를 누르면 학�
 $('nb').addEventListener('copy',copyAsSource);
 $('q').oninput=runSearch;
 $('qx').onclick=()=>{$('q').value='';runSearch();$('q').focus()};
-$('copy').onclick=async()=>{const ok=await copyText(reindT(copySrc,copyUnit));$('copy').textContent=ok?'복사됨':'복사 실패';setTimeout(()=>$('copy').textContent='복사',1200)};
+const doCopy=()=>copyText(reindT(copySrc,copyUnit));
+$('copy').onclick=async()=>{const ok=await doCopy();$('copy').textContent=ok?'복사됨':'복사 실패';setTimeout(()=>$('copy').textContent='복사',1200)};
 $('view').onclick=()=>{if(!toggled($('view')))viewMenu()};
 $('when').onclick=histMenu;
 $('viewers').onclick=viewerMenu;
@@ -2474,9 +2555,14 @@ $('envb').onclick=()=>{
 $('dl').onclick=()=>{
   if(toggled($('dl')))return;
   if(S.paused)return pop($('dl'),'<div class="ph">일시정지 중에는 내려받을 수 없습니다</div>',()=>{});
-  pop($('dl'),(cur?`<a class="mi" href="/api/raw?path=${enc(cur)}" download><span>이 파일</span></a>`:'')+'<a class="mi" href="/api/zip" download><span>폴더 전체 (zip)</span></a>',()=>setTimeout(closePop,0));
+  const d=pickedDir();
+  pop($('dl'),(cur?`<a class="mi" href="/api/raw?path=${enc(cur)}" download><span>이 파일</span><i>${esc(cur.split('/').pop())}</i></a>`:'')+(d?`<a class="mi" href="/api/dirzip?dir=${enc(d)}" download title="${esc(d)}"><span>고른 폴더 (zip)</span><i>${esc(d.split('/').pop())}</i></a>`:'')+'<a class="mi" href="/api/zip" download><span>전체 (zip)</span></a>',()=>setTimeout(closePop,0));
 };
 $('mdp').onclick=()=>{mdPrev=!mdPrev;store.set('mdp',mdPrev?'1':'0');srcOnce=false;if(doc)render()};
+$('more').onclick=moreMenu;
+new ResizeObserver(fitHead).observe(document.querySelector('header'));
+headMo.observe(document.querySelector('header'),{childList:true,characterData:true,subtree:true,attributes:true,attributeFilter:['style']});
+headMo.observe(document.body,{attributes:true,attributeFilter:['class']});
 $('side').onclick=()=>document.body.classList.toggle('noside');
 $('shade').onclick=()=>document.body.classList.add('noside');
 $('follow').onclick=()=>{setFollow(!follow);if(follow&&S.last&&(S.last!==cur||curV))load(S.last,{reveal:true})};
