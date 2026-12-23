@@ -83,8 +83,9 @@ class ReadTest(unittest.TestCase):
         self.assertEqual(lc.clean_text("\x1b[31mred\x1b[0m"), "red")
 
     def test_excluded_names(self):
-        for name in (".env", ".env.local", "credentials.json", "id.pem", "photo.PNG"):
+        for name in (".env", ".env.local", "credentials.json", "id.pem"):
             self.assertFalse(lc.name_ok(name), name)
+        self.assertTrue(lc.name_ok("photo.PNG"))          # 이미지는 1.8.0부터 보인다
         self.assertTrue(lc.name_ok("app.py"))
 
 
@@ -327,10 +328,31 @@ class ServerTest(unittest.TestCase):
         # Windows에서는 print가 줄 끝을 \r\n으로 쓴다
         self.assertEqual(out.stdout.decode("utf-8").replace("\r\n", "\n").strip(), lc.release_notes(lc.VERSION))
 
-    def test_no_images_for_students(self):
-        (self.root / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-        self.assertEqual(self.get("/api/img?path=pic.png")[0], 404)
-        self.assertEqual(self.get("/api/raw?path=pic.png")[0], 404)
+    def test_images_and_big_csv_for_students(self):
+        listed = lambda: {f[0] for f in self.get("/api/state")[1]["files"]}
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 400_000
+        last = self.get("/api/state")[1]["last"]
+        (self.root / "pic.png").write_bytes(png)
+        self.wait(lambda: "pic.png" in listed(), "그림이 목록에 없습니다")
+        self.assertEqual(self.get("/api/state")[1]["last"], last)            # 그림 때문에 학생 화면이 옮겨 가지 않는다
+        self.assertEqual(self.get("/api/doc?path=pic.png")[1]["kind"], "img")
+        self.assertEqual(self.get("/api/img?path=pic.png")[1], png)
+        self.assertEqual(self.get("/api/raw?path=pic.png")[1], png)
+        self.assertEqual(self.get("/api/history?path=pic.png")[1]["versions"], [])
+        self.get("/api/search?q=needle")
+        rows = "a,b\n" + "".join(f"{i},값{i}\n" for i in range(60_000))
+        (self.root / "big.csv").write_bytes(rows.encode("utf-8"))
+        (self.root / "big.txt").write_bytes(rows.encode("utf-8"))            # 표가 아닌 큰 글 파일은 그대로 빠진다
+        (self.root / "key.pem").write_text("x")
+        self.wait(lambda: "big.csv" in listed(), "큰 CSV가 목록에 없습니다")
+        d = self.get("/api/doc?path=big.csv")[1]
+        self.assertEqual(d["cut"], len(rows.encode("utf-8")))
+        self.assertTrue(rows.startswith(d["text"]) and d["text"].endswith("\n") and len(d["text"]) <= lc.DATA_HEAD)
+        self.assertEqual(self.get("/api/raw?path=big.csv")[1], rows.encode("utf-8"))
+        self.assertFalse({"big.txt", "key.pem"} & listed())
+        self.get("/api/pause", admin=True, body={"on": True})
+        self.assertEqual(self.get("/api/img?path=pic.png")[0], 423)
+        self.get("/api/pause", admin=True, body={"on": False})
 
     def write(self, text, name="src/app.py"):
         time.sleep(0.05)

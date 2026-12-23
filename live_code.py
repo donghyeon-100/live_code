@@ -45,10 +45,14 @@ from urllib.parse import parse_qs, quote, urlparse
 EXCLUDE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".idea",
                 ".vscode", ".ipynb_checkpoints", ".mypy_cache", ".pytest_cache"}
 EXCLUDE_NAMES = {".env", ".DS_Store", "credentials.json", "secrets.json"}
-EXCLUDE_SUFFIX = {".pem", ".key", ".pyc", ".png", ".jpg", ".jpeg", ".gif", ".zip",
+EXCLUDE_SUFFIX = {".pem", ".key", ".pyc", ".zip",
                   ".db", ".sqlite", ".pkl", ".pt", ".bin", ".ico", ".pdf"}
 MAX_BYTES = 300_000
-# 내 자료 보기에서만 주는 그림. md에 넣은 그림을 보여 주는 데 쓴다. 학생 공유에서는 여전히 주지 않는다
+# 표 자료는 크기 제한이 따로 있다. MAX_BYTES를 넘으면 화면에는 앞부분만 보이고, 받으면 전체를 준다
+DATA_SUFFIX = {".csv", ".tsv"}
+DATA_MAX_BYTES = 20_000_000
+DATA_HEAD = 200_000         # 큰 표에서 화면에 보여 줄 글자 수
+# 그림. 학생 공유에서는 목록에도 나온다(1.8.0부터). 내 자료 보기의 목록에는 넣지 않고 md에 넣은 것만 보여 준다
 IMG_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
              ".webp": "image/webp", ".svg": "image/svg+xml", ".bmp": "image/bmp"}
 IMG_MAX_BYTES = 20_000_000
@@ -78,8 +82,13 @@ LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; 
 
 # 버전과 업데이트 내역. 새 버전을 낼 때 VERSION을 올리고 RELEASES 맨 위에 한 덩어리를 더한다.
 # 화면의 "업데이트 내역"과 GitHub 릴리즈 글(--release-notes)이 모두 이 목록에서 나온다
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 RELEASES = [
+    {"v": "1.8.0", "date": "2026-12-23", "title": "이미지와 큰 CSV도 보이게", "items": [
+        "이미지 파일(png, jpg, gif, webp, bmp, svg)이 학생 목록에 나오고, 화면에서 보고 받을 수 있습니다",
+        "노트북과 md 설명 글에 넣은 이미지 파일도 학생 화면에 보입니다",
+        "300KB가 넘는 CSV와 TSV도 20MB까지 목록에 나옵니다. 화면에는 앞부분만 보이고, 받으면 전체가 들어 있습니다",
+    ]},
     {"v": "1.7.0", "date": "2026-12-22", "title": "폴더 받기, 좁은 화면의 단추", "items": [
         "폴더 하나만 받을 수 있습니다. 파일 목록의 폴더 줄 오른쪽 단추를 누르거나, 폴더를 고른 뒤 내려받기 메뉴에서 받습니다",
         "내려받기 단추가 화면 너비와 상관없이 오른쪽 위에 늘 보입니다",
@@ -178,16 +187,33 @@ def is_env(name: str) -> bool:
     return name.startswith(".env")
 
 
+def suffix(name: str) -> str:
+    return os.path.splitext(name)[1].lower()
+
+
 def name_ok(name: str) -> bool:
     if is_env(name):             # 강사가 켰을 때만 보인다(share_env). 키·인증서 파일은 켜도 빠진다
         return SHARE_ENV
     if name in EXCLUDE_NAMES:
         return False
-    return os.path.splitext(name)[1].lower() not in EXCLUDE_SUFFIX
+    ext = suffix(name)
+    if PRIVATE and ext in (".png", ".jpg", ".jpeg", ".gif"):
+        return False
+    return ext not in EXCLUDE_SUFFIX
 
 
 def size_limit(name: str) -> int:
-    return NB_MAX_BYTES if name.lower().endswith(".ipynb") else MAX_BYTES
+    ext = suffix(name)
+    if ext == ".ipynb":
+        return NB_MAX_BYTES
+    if ext in IMG_TYPES:
+        return IMG_MAX_BYTES
+    return DATA_MAX_BYTES if ext in DATA_SUFFIX else MAX_BYTES
+
+
+def newest(files):
+    """처음에 보여 줄, 가장 최근에 저장한 파일. 그림은 다른 파일이 없을 때만 고른다."""
+    return max(files, key=lambda k: (suffix(k) not in IMG_TYPES, files[k][0]), default=None)
 
 
 def scan():
@@ -270,8 +296,9 @@ def watcher():
             structure = files.keys() != old.keys() or dirs != old_dirs
             state["files"], state["dirs"] = files, dirs
             state["version"] += 1
-            if changed:
-                state["last"] = changed[-1]
+            docs = [k for k in changed if suffix(k) not in IMG_TYPES]
+            if docs:             # 그림이 저장됐다고(plt.savefig 등) 따라가는 학생 화면을 옮기지 않는다
+                state["last"] = docs[-1]
             log.append((state["version"], [(k, files[k][0] // 1_000_000) for k in changed], structure))
             cond.notify_all()
 
@@ -578,10 +605,16 @@ class Version:
         return d
 
 
+def is_cut(rel: str, sig) -> bool:
+    return suffix(rel) in DATA_SUFFIX and sig[1] > MAX_BYTES
+
+
 def build(rel: str, sig, strict: bool):
     p = safe_path(rel)
     if p is None:
         return None
+    if suffix(rel) in IMG_TYPES:
+        return Version(sig, "img")
     try:
         data = p.read_bytes()
     except OSError:              # 편집기가 쓰는 중이면 윈도우에서는 잠겨 있을 수 있다
@@ -596,6 +629,9 @@ def build(rel: str, sig, strict: bool):
         except (ValueError, TypeError, AttributeError, KeyError):
             if strict:
                 return None
+    if is_cut(rel, sig):         # 큰 표는 앞부분만 들고 있는다. 줄 중간에서 자르지 않는다
+        text = text[:DATA_HEAD]
+        text = text[:text.rfind("\n") + 1] or text
     return Version(sig, "text", text=text)
 
 
@@ -757,7 +793,7 @@ def mark_cells(base_cells, cells):
     return out
 
 
-def doc_payload(ver: Version, base):
+def doc_payload(ver: Version, base, cut=False):
     key = base.id if base else 0
     cached = ver.resp
     if cached and cached[0] == key and cached[3] == ver.sig:
@@ -767,8 +803,10 @@ def doc_payload(ver: Version, base):
     if ver.kind == "nb":
         d["lang"] = ver.lang
         d["cells"] = mark_cells(base.cells, ver.cells) if base and base.kind == "nb" else ver.cells
-    else:
+    elif ver.kind == "text":
         d["text"] = ver.text
+        if cut:
+            d["cut"] = ver.sig[1]
         if base and base.kind == "text":
             d["chg"], d["del"] = diff_lines(base.lines(), ver.lines())
     raw = json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
@@ -804,7 +842,7 @@ def search(q: str):
     hits = []
     for rel, sig in files:
         ver = peek(rel, sig) if PRIVATE else ensure(rel, sig)
-        if ver is None or ver.kind == "x" or ql not in ver.low:
+        if ver is None or ver.kind in ("x", "img") or ql not in ver.low:
             continue
         if ver.kind == "nb":     # 노트북은 셀 본문만 보고 번호는 셀 순번이다
             lines = [(i, line) for i, c in enumerate(ver.cells, 1) for line in c["s"].split("\n")]
@@ -1202,11 +1240,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.diff(arg("path"), arg("a"), arg("b"))
         if route == "/api/history":
             with hist_lock:
-                vs = [{"v": v.id, "ts": int(v.ts * 1000)} for v in hist.get(arg("path"), []) if v.kind != "x"]
+                vs = [{"v": v.id, "ts": int(v.ts * 1000)} for v in hist.get(arg("path"), []) if v.kind not in ("x", "img")]
             return self.send_json({"versions": vs})
         if route == "/api/blob":
             return self.blob(arg("h"), arg("path"))
-        if route == "/api/img" and PRIVATE:
+        if route == "/api/img":
             return self.img(arg("path"), arg("name"))
         if route == "/api/raw":
             return self.raw(arg("path"))
@@ -1318,7 +1356,7 @@ class Handler(BaseHTTPRequestHandler):
             shared = rel in state["files"]
         if ver is None or ver.kind == "x" or not shared:
             return self.not_found()
-        raw, gz = doc_payload(ver, pick_base(rel, ver))
+        raw, gz = doc_payload(ver, pick_base(rel, ver), is_cut(rel, ver.sig))
         self.send(200, raw, "application/json; charset=utf-8", gz=gz)
 
     def diff(self, rel, a, b):
@@ -1326,7 +1364,7 @@ class Handler(BaseHTTPRequestHandler):
         new = find_version(rel, b) if b else self.current(rel)
         with cond:
             shared = rel in state["files"]
-        if old is None or new is None or not shared or "x" in (old.kind, new.kind):
+        if old is None or new is None or not shared or {"x", "img"} & {old.kind, new.kind}:
             return self.not_found()
         self.send_json({"kind": "diff", "nb": new.kind == "nb", "a": int(old.ts * 1000), "b": int(new.ts * 1000),
                         "ts": int(new.ts * 1000), "mt": new.sig[0] // 1_000_000,
@@ -1349,6 +1387,8 @@ class Handler(BaseHTTPRequestHandler):
                            ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")))
 
     def img(self, rel, name):
+        if state["paused"]:
+            return self.send(423, "일시정지 중에는 볼 수 없습니다")
         p = image_path(rel, name)
         try:
             if p is None or p.stat().st_size > IMG_MAX_BYTES:
@@ -1598,6 +1638,9 @@ body.admin #envb{display:inline-block}
 body.env #envb{border-color:var(--bad);color:var(--bad)}
 body.admin #pause{display:inline-block}
 body.paused #pause{border-color:var(--warn);color:var(--warn)}
+#pic{display:none;padding:14px;text-align:center}
+#pic img{max-width:100%;height:auto;background:#fff;border-radius:4px}
+#code .cut{position:sticky;left:0;width:max-content;max-width:80vw;white-space:normal;padding:12px 16px;color:var(--mut);font-family:inherit}
 #banner{display:none;align-items:center;gap:10px;padding:6px 12px;background:var(--accbg);border-bottom:1px solid var(--line);font-size:12px}
 #banner span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #banner button{height:24px}
@@ -1779,7 +1822,7 @@ button.big.on{background:var(--acc);color:#fff}
   <div id="banner"><span id="bantext"></span><button id="latest">최신 보기</button></div>
   <div id="defer"><span>새로 저장된 내용이 있습니다. 선택을 풀거나 복사하면 반영됩니다.</span><button id="defergo">지금 반영</button></div>
   <div class="codebox">
-    <div id="scroll"><div id="code"></div><div id="nb"></div></div>
+    <div id="scroll"><div id="code"></div><div id="nb"></div><div id="pic"></div></div>
     <button id="pill"></button>
     <div id="ptoast" role="status" title="눌러서 강사가 가리키는 곳으로 이동"><span aria-hidden="true">👉</span><span id="pttext"></span><button id="ptgo">보러 가기</button><button id="ptx" title="알림 닫기" aria-label="알림 닫기">✕</button></div>
   </div>
@@ -1989,7 +2032,8 @@ function paintText(d){
     (d.del||[]).forEach(i=>{if(i<=n)cls[i]+=' del';else cls[n]+=' delb'});
   }
   c.classList.remove('diff');c.style.setProperty('--gd',String(n).length);
-  c.innerHTML=lines.map((l,i)=>`<div class="ln${cls[i+1]}" data-n="${i+1}">${l||'\n'}</div>`).join('');   // 빈 줄도 드래그 복사에 남게
+  c.innerHTML=lines.map((l,i)=>`<div class="ln${cls[i+1]}" data-n="${i+1}">${l||'\n'}</div>`).join('')   // 빈 줄도 드래그 복사에 남게
+    +(d.cut?`<div class="cut">파일이 커서(${(d.cut/1e6).toFixed(1)}MB) 앞부분 ${n}줄만 보입니다. 전체는 내려받아서 보세요</div>`:'');
 }
 // 두 저장본 비교: 지워진 줄은 빨강, 새로 생긴 줄은 초록, 같은 부분은 접어 둔다
 function paintDiff(d){
@@ -2080,7 +2124,7 @@ function polish(el){
     if(hit){a.title=hit;a.onclick=e=>{e.preventDefault();setFollow(false);load(hit)}}    // 같은 폴더 안의 문서는 여기서 연다
     else{a.target='_blank';a.rel='noopener noreferrer'}
   });
-  if(priv&&cur)el.querySelectorAll('img').forEach(im=>{      // md에 넣은 그림은 내 자료 보기에서만 보인다
+  if(cur)el.querySelectorAll('img').forEach(im=>{      // md에 넣은 그림 파일은 서버에서 받아 온다
     const u=im.getAttribute('src');
     if(!relUrl(u))return;
     let name=u;try{name=decodeURIComponent(u)}catch(e){}
@@ -2201,9 +2245,13 @@ function needsMath(d,isMd){
   return isMd&&hasMath(d.text);
 }
 async function render(){
-  const d=doc,isMd=d.kind==='text'&&/\.(md|markdown)$/i.test(cur);
+  const d=doc,isImg=d.kind==='img',isMd=d.kind==='text'&&/\.(md|markdown)$/i.test(cur);
   $('mdp').style.display=isMd?'':'none';$('mdp').classList.toggle('on',mdPrev);
-  if(d.kind==='nb'||(isMd&&mdPrev&&!srcOnce)){
+  $('pic').style.display=isImg?'block':'none';
+  if(isImg){
+    mode='img';$('nb').style.display=$('code').style.display='none';copySrc='';
+    $('pic').innerHTML=`<img alt="${esc(cur)}" src="/api/img?path=${enc(cur)}&t=${d.mt}">`;
+  }else if(d.kind==='nb'||(isMd&&mdPrev&&!srcOnce)){
     await Promise.all([mdLibs(),needsMath(d,isMd)?mathLib():0]);
     if(d!==doc)return;
     mode='nb';$('code').style.display='none';$('nb').style.display='block';
@@ -2226,7 +2274,7 @@ function crumb(){
   document.title=path.slice(i+1)+' · '+APP;
 }
 function target(n){
-  if(!n||mode==='diff')return null;
+  if(!n||mode==='diff'||mode==='img')return null;
   return mode==='nb'?$('nb').querySelector('[data-c="'+n+'"]'):$('code').children[n-1];
 }
 function topOf(el){const sc=$('scroll');return el.getBoundingClientRect().top-sc.getBoundingClientRect().top+sc.scrollTop}
@@ -2287,7 +2335,7 @@ async function getState(){
 }
 function clearView(){
   loadSeq++;cur=null;curV=null;doc=null;copySrc='';mode='text';
-  $('nb').replaceChildren();$('nb').style.display='none';$('code').style.display='block';$('code').innerHTML='';
+  $('nb').replaceChildren();$('pic').replaceChildren();$('nb').style.display=$('pic').style.display='none';$('code').style.display='block';$('code').innerHTML='';
   $('crumb').textContent='파일을 고르세요';$('when').style.display='none';$('mdp').style.display='none';$('banner').style.display='none';
   document.title=APP;
 }
@@ -2302,6 +2350,7 @@ async function onFiles(d){
   if(!started){started=true;const first=S.last||(S.files[0]&&S.files[0][0]);if(first)return load(first,{reveal:true});return renderNav()}
   if(d.init){if(cur&&!curV&&doc&&mt[cur]!==doc.mt)return refresh(cur,{keep:true});return renderNav()}
   if(!ch.length)return renderNav();
+  if(ch.every(c=>IMG_EXT.test(c[0])))d.last=null;                        // 그림만 바뀌었으면 화면을 옮기거나 알리지 않는다
   if(follow&&d.last)return refresh(d.last,{keep:true,reveal:true});
   if(d.last&&(d.last!==cur||curV))showPill(d.last,(priv?'바뀐 파일: ':'강사가 수정 중: ')+d.last+'  →');
   if(cur&&!curV&&ch.some(c=>c[0]===cur))return refresh(cur,{keep:true});
@@ -2874,8 +2923,7 @@ def main(argv=None):
             HIST_DIR = None
     files, dirs = scan()
     state["files"], state["dirs"] = files, dirs
-    if files:
-        state["last"] = max(files, key=lambda k: files[k][0])
+    state["last"] = newest(files)
     try:
         server = Server(("0.0.0.0", port), Handler)
     except OSError:
