@@ -82,8 +82,14 @@ LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; 
 
 # 버전과 업데이트 내역. 새 버전을 낼 때 VERSION을 올리고 RELEASES 맨 위에 한 덩어리를 더한다.
 # 화면의 "업데이트 내역"과 GitHub 릴리즈 글(--release-notes)이 모두 이 목록에서 나온다
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 RELEASES = [
+    {"v": "1.9.0", "date": "2026-12-29", "title": "실명제와 투표", "items": [
+        "실명제: 강사가 학생 명단을 넣으면 학생은 접속할 때 자기 이름을 고릅니다. 명단은 강사 화면 왼쪽 아래의 접속 인원을 눌러 고칩니다",
+        "같은 이름이 이미 접속 중이면 이전 연결을 종료하고 새로 연결할지 묻습니다",
+        "투표: 팝업 메시지에서 질문과 항목을 보냅니다. 제한 시간과 중복 선택을 정할 수 있습니다",
+        "투표 결과는 강사 화면에 바로 보이고, 학생에게는 투표가 끝난 뒤에 보입니다",
+    ]},
     {"v": "1.8.0", "date": "2026-12-23", "title": "이미지와 큰 CSV도 보이게", "items": [
         "이미지 파일(png, jpg, gif, webp, bmp, svg)이 학생 목록에 나오고, 화면에서 보고 받을 수 있습니다",
         "노트북과 md 설명 글에 넣은 이미지 파일도 학생 화면에 보입니다",
@@ -153,12 +159,18 @@ DATA_DIR = None                  # 라이브러리와 저장 이력을 두는 �
 SHARE_ENV = False                # .env 파일도 보일지. 강사가 켤 때만 켜지고, 서버를 다시 띄우면 꺼진다
 HIST_DIR = None                  # 이 공유 폴더의 저장 이력. None이면 디스크에 남기지 않는다
 state = {"version": 0, "files": {}, "dirs": [], "last": None, "vseq": 0,
-         "paused": False, "point": None, "offline": False, "mseq": 0}
+         "paused": False, "point": None, "offline": False, "mseq": 0, "pseq": 0}
 log = deque(maxlen=100)          # (version, [(바뀐 파일, mtime ms)], 구조가 바뀌었는지)
 cond = threading.Condition()
 viewers = {}                     # 브라우저 id -> {"n": 열린 연결 수, "name", "ip", "since"}
 msgs = deque(maxlen=20)          # 강사가 보낸 팝업 메시지. 메모리에만 두고 디스크에 남기지 않는다
-MSG_KINDS = ("link", "code", "md", "text")
+MSG_KINDS = ("link", "code", "md", "text", "poll")
+votes = {}                       # 투표 id -> {투표한 사람: {"name", "pick": [항목 순번]}}
+POLL_OPTS = 20                   # 투표 항목의 최대 개수
+ROSTER = ()                      # 실명제 명단. 비어 있으면 실명제가 꺼진 것이다
+claims = {}                      # 이름 -> 그 이름으로 들어온 브라우저 id
+kicked = {}                      # 같은 이름으로 다시 접속해서 끊긴 브라우저 id -> 이름
+teachers = set()                 # 강사 토큰을 보여 준 브라우저 id
 MSG_MAX = 100_000                # 팝업 메시지 한 개의 최대 글자 수
 
 hist = {}                        # 경로 -> [Version, ...] 오래된 것부터
@@ -1090,6 +1102,14 @@ def add_msg(body):
             for m in list(msgs):
                 if m["id"] == body["del"]:
                     msgs.remove(m)
+                    votes.pop(m["id"], None)
+            state["mseq"] += 1
+            bump()
+            return None
+        if "end" in body:        # 투표 끝내기
+            for m in msgs:
+                if m["id"] == body["end"] and m["kind"] == "poll":
+                    m["closed"] = True
             state["mseq"] += 1
             bump()
             return None
@@ -1106,8 +1126,145 @@ def add_msg(body):
         lang = lang.strip().lower() if re.fullmatch(r"\s*[\w+#.-]{0,20}\s*", lang) else ""
         # id는 밀리초 시각. 서버를 다시 띄워도 학생 브라우저가 기억한 "읽은 메시지"와 겹치지 않는다
         mid = max(int(time.time() * 1000), msgs[-1]["id"] + 1 if msgs else 0)
-        msgs.append({"id": mid, "kind": kind, "text": text, "lang": lang if kind == "code" else ""})
+        m = {"id": mid, "kind": kind, "text": text, "lang": lang if kind == "code" else ""}
+        if kind == "poll":
+            opts, secs = body.get("opts"), body.get("secs") or 0
+            if not isinstance(opts, list) or not all(isinstance(o, str) for o in opts):
+                return "잘못된 요청입니다."
+            opts = list(dict.fromkeys(" ".join(o.split()) for o in opts if o.strip()))
+            if not 2 <= len(opts) <= POLL_OPTS:
+                return f"항목은 서로 다르게 2개부터 {POLL_OPTS}개까지 넣을 수 있습니다."
+            if any(len(o) > 200 for o in opts):
+                return "항목 하나는 200자까지 넣을 수 있습니다."
+            if type(secs) is not int or not (secs == 0 or 5 <= secs <= 86400):
+                return "제한 시간은 5초부터 24시간까지 정할 수 있습니다."
+            m.update(opts=opts, multi=bool(body.get("multi")), closed=False,
+                     until=time.time() + secs if secs else 0)
+            votes[mid] = {}
+        msgs.append(m)
+        for old in votes.keys() - {x["id"] for x in msgs}:       # 목록에서 밀려난 투표
+            del votes[old]
         state["mseq"] += 1
+        bump()
+    return None
+
+
+def poll_open(m):
+    return not m["closed"] and not (m["until"] and time.time() >= m["until"])
+
+
+def msg_view(m, voter, admin):
+    """화면에 줄 메시지. 투표 결과는 강사에게는 바로, 학생에게는 끝난 뒤에 준다. 누가 골랐는지는 강사만 본다."""
+    if m["kind"] != "poll":
+        return m
+    got, is_open = votes.get(m["id"], {}), poll_open(m)
+    d = {k: m[k] for k in ("id", "kind", "text", "lang", "opts", "multi")}
+    d["open"] = is_open
+    # 학생 PC의 시계가 틀릴 수 있으니 끝나는 시각이 아니라 남은 시간을 준다
+    d["left"] = max(0, int((m["until"] - time.time()) * 1000)) if is_open and m["until"] else None
+    d["mine"] = got[voter]["pick"] if voter in got else None
+    if admin or not is_open:
+        d["voters"] = len(got)
+        d["counts"] = [sum(i in v["pick"] for v in got.values()) for i in range(len(m["opts"]))]
+    if admin:
+        d["who"] = [[v["name"] for v in got.values() if i in v["pick"]] for i in range(len(m["opts"]))]
+        d["rest"] = [n for n in ROSTER if n not in got]
+    return d
+
+
+def voter_key(cid):
+    """한 사람이 한 표를 갖게 하는 값. 실명제면 이름이고(이름을 못 골랐으면 None), 아니면 브라우저 id다."""
+    return name_of(cid) if ROSTER else ("c:" + cid if cid else None)
+
+
+def add_vote(body):
+    cid, pick = str(body.get("c") or "")[:40], body.get("pick")
+    with cond:
+        m = next((m for m in msgs if m["id"] == body.get("id") and m["kind"] == "poll"), None)
+        if m is None:
+            return "지워진 투표입니다."
+        if not poll_open(m):
+            return "끝난 투표입니다."
+        who = voter_key(cid)
+        if who is None:
+            return "이름을 먼저 골라 주세요."
+        if (not isinstance(pick, list) or not all(type(i) is int and 0 <= i < len(m["opts"]) for i in pick)
+                or not pick or (len(set(pick)) > 1 and not m["multi"])):
+            return "항목을 골라 주세요."
+        got = votes[m["id"]]
+        if who not in got and len(got) >= 1000:
+            return "더 받을 수 없습니다."
+        got[who] = {"name": who if ROSTER else (viewers.get(cid) or {}).get("name") or "이름 없음", "pick": sorted(set(pick))}
+        state["pseq"] += 1
+        bump()
+    return None
+
+
+def name_of(cid):
+    return next((n for n, c in claims.items() if c == cid), None)
+
+
+def online(cid):
+    return viewers.get(cid, {}).get("n", 0) > 0
+
+
+def join_as(cid, name, force):
+    """실명제에서 이름을 차지한다. 다른 브라우저가 그 이름으로 접속 중이면 force일 때만 그쪽을 끊고 들어간다."""
+    with cond:
+        if not cid or name not in ROSTER:
+            return {"ok": False, "why": "list"}
+        old = claims.get(name)
+        if old and old != cid:
+            if online(old):
+                if not force:
+                    return {"ok": False, "why": "taken"}
+                if len(kicked) > 500:
+                    kicked.clear()
+                kicked[old] = name
+        for n in [n for n, c in claims.items() if c == cid]:
+            del claims[n]
+        claims[name] = cid
+        kicked.pop(cid, None)
+        bump()
+        return {"ok": True}
+
+
+def roster_file() -> Path:
+    return DATA_DIR / "roster.json"
+
+
+def clean_roster(names):
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        return ()
+    return tuple(dict.fromkeys(n for n in (" ".join(x.split())[:30] for x in names) if n))[:200]
+
+
+def load_roster():
+    """실명제 명단을 읽는다. 학생 실명이라 코드(공개 저장소)에 넣지 않고 이 PC의 설정 자리에만 둔다."""
+    global ROSTER
+    try:
+        ROSTER = clean_roster(json.loads(roster_file().read_text(encoding="utf-8-sig")).get("names"))
+    except FileNotFoundError:
+        ROSTER = ()
+    except (OSError, ValueError, AttributeError):
+        ROSTER = ()
+        print(f"학생 명단을 읽지 못했습니다. 실명제 없이 시작합니다: {roster_file()}")
+
+
+def set_roster(names):
+    global ROSTER
+    new = clean_roster(names)
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = roster_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps({"names": new}, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, roster_file())
+    except OSError:
+        return "명단을 저장하지 못했습니다."
+    with cond:
+        ROSTER = new
+        for n in [n for n in claims if n not in new]:
+            del claims[n]
         bump()
     return None
 
@@ -1229,7 +1386,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(git_info())
         if route == "/api/msgs" and not PRIVATE:
             with cond:
-                return self.send_json({"msgs": list(msgs), "mseq": state["mseq"]})
+                who, admin = voter_key(arg("c")[:40]), self.is_admin()
+                return self.send_json({"msgs": [msg_view(m, who, admin) for m in msgs], "mseq": state["mseq"]})
+        if route == "/api/roster" and not PRIVATE:
+            with cond:
+                return self.send_json({"names": ROSTER, "on": [n for n, c in claims.items() if online(c)]})
         if route == "/api/viewers":
             if not self.is_admin():
                 return self.send(403, "forbidden")
@@ -1259,7 +1420,7 @@ class Handler(BaseHTTPRequestHandler):
             hits, more = search(q)
             return self.send_json({"hits": hits, "more": more})
         if route == "/events":
-            return self.events(arg("c"), arg("n"))
+            return self.events(arg("c"), arg("n"), arg("a") == "1")
         self.not_found()
 
     def do_POST(self):
@@ -1286,8 +1447,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.folder(body)
         if PRIVATE and route == "/api/git/pull" and self.headers.get("X-Live-Code") == "1":
             return self.send_json(git_pull())     # 화면의 "자료 받기"
+        if route in ("/api/join", "/api/vote") and not PRIVATE and isinstance(body, dict):    # 학생도 보내는 것
+            if route == "/api/vote":
+                err = add_vote(body)
+                return self.send_json({"ok": not err, "msg": err or ""})
+            cid = str(body.get("c") or "")[:40]
+            if self.is_admin() and cid:
+                with cond:
+                    teachers.add(cid)
+                return self.send_json({"ok": True})
+            return self.send_json(join_as(cid, str(body.get("name") or ""), body.get("force") is True))
         if not self.is_admin() or not isinstance(body, dict):
             return self.send(403, "forbidden")
+        if route == "/api/roster" and not PRIVATE:
+            err = set_roster(body.get("names"))
+            return self.send_json({"ok": not err, "msg": err or "", "names": ROSTER})
         if route == "/api/pause":
             with cond:
                 state["paused"] = bool(body.get("on"))
@@ -1459,8 +1633,15 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
 
-    def events(self, cid, name):
+    def turned_away(self, cid, teacher):
+        """실명제에서 이 연결을 끊어야 하면 화면에 알릴 말을, 아니면 None을 돌려준다. cond를 잡은 채로 부른다."""
+        if not ROSTER or teacher or name_of(cid):
+            return None
+        return {"kicked": kicked[cid]} if cid in kicked else {"need": True}
+
+    def events(self, cid, name, teacher=False):
         cid = cid[:40] or f"conn-{id(self)}"
+        teacher = teacher and cid in teachers
         name = " ".join(name.split())[:30]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -1469,11 +1650,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
+        # 강사 화면과 학생 화면을 한 브라우저에서 같이 열어도 따로 센다
+        key = cid + "#t" if teacher else cid
         with cond:
-            v = viewers.setdefault(cid, {"n": 0, "name": name, "ip": self.client_ip(), "since": time.time()})
-            v["n"] += 1
-            v["name"] = name
-            bump()
+            away = self.turned_away(cid, teacher)
+            if not away:
+                if ROSTER and not teacher:
+                    name = name_of(cid)
+                v = viewers.setdefault(key, {"n": 0, "name": name, "ip": self.client_ip(), "since": time.time()})
+                v["n"] += 1
+                v["name"] = name
+                bump()
+        if away:
+            try:
+                self.wfile.write(("data: " + json.dumps(away, ensure_ascii=False) + "\n\n").encode("utf-8"))
+            except OSError:
+                pass
+            return
         seen = vseen = None
         quiet = 0
         try:
@@ -1481,6 +1674,9 @@ class Handler(BaseHTTPRequestHandler):
                 with cond:
                     cond.wait_for(lambda: state["version"] != seen or state["vseq"] != vseen, timeout=4)
                     msg = {}
+                    away = self.turned_away(cid, teacher)
+                    if ROSTER and not teacher and not away and key in viewers:
+                        viewers[key]["name"] = name_of(cid)      # 이름을 바꿨거나 실명제가 켜졌다
                     v = state["version"]
                     if v != seen:
                         changed, structure = {}, False
@@ -1498,6 +1694,11 @@ class Handler(BaseHTTPRequestHandler):
                         vseen = state["vseq"]
                         msg.update(viewers=len(viewers), paused=state["paused"], point=state["point"], mseq=state["mseq"],
                                    env=SHARE_ENV)
+                        if teacher:
+                            msg["pseq"] = state["pseq"]
+                if away:
+                    self.wfile.write(("data: " + json.dumps(away, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                    return
                 # 학생이 탭을 닫았는지 본다. 읽을 것이 있는데 비어 있으면 끊긴 연결이다
                 if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1024):
                     return
@@ -1513,11 +1714,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         finally:
             with cond:
-                v = viewers.get(cid)
+                v = viewers.get(key)
                 if v:
                     v["n"] -= 1
                     if v["n"] <= 0:
-                        del viewers[cid]
+                        del viewers[key]
                 bump()
 
 
@@ -1778,6 +1979,32 @@ button.big.on{background:var(--acc);color:#fff}
 .crow{display:flex;gap:10px;align-items:center;min-height:30px}
 .card #clang{width:260px;height:30px;margin:0;text-align:left;font-size:13px;padding:0 10px}
 #cerr{color:var(--bad);font-size:13px;flex:1}
+/* 투표 */
+#cpoll{display:none;flex-direction:column;gap:8px}
+#copt{width:100%;min-height:120px;resize:vertical;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:10px;font:inherit;font-size:14px;line-height:1.6;outline:none}
+#copt:focus{border-color:var(--acc)}
+.crow label{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.card .crow input[type=number]{width:64px;height:30px;margin:0;font-size:13px;padding:0 6px}
+.card input[type=checkbox],.card input[type=radio]{width:17px;height:17px;margin:0;padding:0;flex-shrink:0;accent-color:var(--acc)}
+.pq{font-weight:600}
+.popts{display:flex;flex-direction:column;gap:8px;margin-top:14px}
+.popt{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:15px;cursor:pointer;word-break:break-word}
+.popt:hover,.popt:has(input:checked){border-color:var(--acc)}
+.pres{position:relative;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:15px;overflow:hidden}
+.pres.mine{border-color:var(--acc)}
+.pres .bar{position:absolute;inset:0 auto 0 0;background:var(--accbg)}
+.pres .t{position:relative;display:flex;gap:10px;word-break:break-word}
+.pres .t span{flex:1}
+.pres small{position:relative;display:block;color:var(--mut);font-size:12px;margin-top:4px}
+.pinfo{margin:12px 0 0!important;font-size:13px}
+/* 실명제: 이름 고르기 */
+#glist{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;max-height:50vh;overflow:auto;margin-bottom:14px}
+#glist:empty{display:none}
+#glist button{height:44px;font-size:15px;padding:0 4px;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.2}
+#glist button.busy{color:var(--mut)}
+#glist small{font-size:10px;color:var(--ok)}
+#gmodal{z-index:50}
+#rnames{width:100%;min-height:260px;resize:vertical;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:10px;font:inherit;font-size:14px;line-height:1.6;outline:none}
 .mi .mprev{max-width:340px;overflow:hidden;text-overflow:ellipsis}
 .mi b.new{color:var(--bad);font-size:10px}
 @media (max-width:760px){
@@ -1831,11 +2058,18 @@ button.big.on{background:var(--acc);color:#fff}
 <div class="modal" id="modal"><div class="card"><h2>이 주소로 접속하세요</h2><p id="jsub"></p><div id="qr"></div><div id="jurl"></div><button id="jclose">닫기</button></div></div>
 <div class="modal" id="mmodal"><div class="card wide" role="dialog" aria-label="팝업 메시지"><div class="mhead"><h2>팝업 메시지</h2><span id="mtime"></span><button class="icon" id="mx" title="닫기" aria-label="닫기">✕</button></div><div id="mbody"></div><div class="mbtns" id="mbtns"></div></div></div>
 <div class="modal" id="cmodal"><div class="card wide" role="dialog" aria-label="팝업 메시지 보내기"><div class="mhead"><h2>팝업 메시지 보내기</h2><span>접속한 학생 모두에게 바로 뜹니다</span></div>
-<div class="seg" id="ckind"><button data-k="link">링크</button><button data-k="code">코드</button><button data-k="md">마크다운</button><button data-k="text">글</button></div>
+<div class="seg" id="ckind"><button data-k="link">링크</button><button data-k="code">코드</button><button data-k="md">마크다운</button><button data-k="text">글</button><button data-k="poll">투표</button></div>
 <textarea id="ctext" spellcheck="false" placeholder="링크, 코드, 마크다운을 붙여 넣으세요. 종류는 내용을 보고 고르고, 위에서 바꿀 수 있습니다." aria-label="보낼 내용"></textarea>
+<div id="cpoll"><textarea id="copt" spellcheck="false" placeholder="항목을 한 줄에 하나씩 적으세요&#10;예) 이해했어요&#10;한 번 더 설명해 주세요" aria-label="투표 항목"></textarea>
+<div class="crow" style="flex-wrap:wrap"><label><input type="checkbox" id="cmulti">중복 선택 허용</label><span style="flex:1"></span><span>제한 시간</span><label><input type="number" id="cmin" min="0" max="1440" inputmode="numeric">분</label><label><input type="number" id="csec" min="0" max="59" inputmode="numeric">초</label><span style="color:var(--mut);font-size:12px">비우면 제한 없음</span></div></div>
 <div class="crow"><input id="clang" placeholder="코드 언어 (예: python) · 비우면 자동" autocomplete="off" spellcheck="false" aria-label="코드 언어"><span id="cerr"></span></div>
 <div class="mbtns"><button id="ccancel">취소</button><button id="csend" class="big on">보내기 (Ctrl+Enter)</button></div></div></div>
 <div class="modal" id="rmodal"><div class="card wide" role="dialog" aria-label="업데이트 내역"><div class="mhead"><h2>업데이트 내역</h2><span id="rsub"></span><button class="icon" id="rx" title="닫기" aria-label="닫기">✕</button></div><div id="rbody"></div></div></div>
+<div class="modal" id="lmodal"><div class="card wide" style="max-width:min(94vw,460px)" role="dialog" aria-label="학생 명단"><div class="mhead"><h2>학생 명단</h2><span>한 줄에 한 명</span></div>
+<textarea id="rnames" spellcheck="false" aria-label="학생 명단"></textarea>
+<p style="margin:0">명단이 있으면 학생은 접속할 때 자기 이름을 고릅니다. 비우면 실명제를 끕니다. 명단은 이 PC에만 저장됩니다.</p>
+<div class="crow"><span id="lerr" style="color:var(--bad);flex:1"></span></div><div class="mbtns"><button id="lcancel">취소</button><button id="lsave" class="big on">저장</button></div></div></div>
+<div class="modal" id="gmodal"><div class="card" role="dialog" aria-labelledby="gh"><h2 id="gh"></h2><p id="gsub"></p><div id="glist"></div><div class="btns" id="gbtn"></div></div></div>
 <div class="modal" id="nmodal"><div class="card"><h2>이름을 알려 주세요</h2><p>강사 화면의 접속 목록에 표시됩니다</p><input id="nin" maxlength="30" autocomplete="name" aria-label="이름"><div class="btns"><button id="nok" class="on">확인</button><button id="nskip">건너뛰기</button></div></div></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -2388,6 +2622,7 @@ function kick(){       // 선택이 풀리면 잠깐 뒤에 반영한다
   clearTimeout(kickT);kickT=setTimeout(()=>{if(pending&&!selecting())flush()},300);
 }
 async function onEvent(d){
+  if(d.kicked!=null||d.need)return away(d);
   let pt=false;
   if(d.viewers!=null)S.viewers=d.viewers;
   if('paused' in d)S.paused=d.paused;
@@ -2397,13 +2632,65 @@ async function onEvent(d){
   if(d.v!=null)await onFiles(d);
   if(pt)onPoint();
   if(d.mseq!=null&&d.mseq!==mseq&&!priv){const first=mseq===null;mseq=d.mseq;await onMsgs(first)}
+  else if(d.pseq!=null&&d.pseq!==pseq&&mseq!==null){pseq=d.pseq;await onMsgs(false)}     // 강사 화면: 누가 투표했다
 }
 function connect(){
   if(es)es.close();
-  es=new EventSource('/events?c='+enc(cid)+'&n='+enc(priv?'(내 자료)':isAdmin?'(강사 화면)':myName||''));
+  es=new EventSource('/events?c='+enc(cid)+'&n='+enc(priv?'(내 자료)':isAdmin?'(강사 화면)':myName||'')+(isAdmin?'&a=1':''));
   let chain=Promise.resolve();
   es.onmessage=e=>{const d=JSON.parse(e.data);chain=chain.then(()=>onEvent(d)).catch(()=>{})};
   es.onerror=()=>{$('dot').classList.add('off');$('conn').textContent='연결 끊김, 재시도 중'};
+}
+// 실명제: 명단이 있으면 이름을 고른 뒤에만 연결한다. 같은 이름이 이미 있는지는 서버가 정한다
+let roster=[];
+function gate(h,sub,list,btns){
+  $('gh').textContent=h;$('gsub').textContent=sub;$('glist').innerHTML=list||'';
+  $('gbtn').replaceChildren(...btns.map(([t,fn,on])=>{const b=document.createElement('button');b.textContent=t;if(on)b.className='on';b.onclick=fn;return b}));
+  $('gmodal').style.display='flex';
+}
+const ungate=()=>{$('gmodal').style.display='none'};
+async function getRoster(){try{const r=await fetch('/api/roster');if(r.ok){const d=await r.json();roster=d.names;return d}}catch(e){}return null}
+async function join(b){try{const r=await fetch('/api/join',{method:'POST',headers:{...ah(),'Content-Type':'application/json'},body:JSON.stringify({c:cid,...b})});if(r.ok)return await r.json()}catch(e){}return null}
+async function enter(){
+  if(priv)return connect();
+  if(isAdmin){await join({});return connect()}
+  const d=await getRoster();
+  if(!d)return setTimeout(enter,2000);
+  if(!roster.length){ungate();connect();if(myName===null)nameModal();return}      // 실명제가 아니면 예전처럼 처음에만 이름을 묻는다
+  $('nmodal').style.display='none';
+  if(myName&&roster.includes(myName))return joinAs(myName);
+  pickName();
+}
+async function pickName(err){
+  const d=await getRoster()||{on:[]};
+  if(!roster.length)return nameModal();
+  gate('이름을 선택하세요',err||'강사 화면의 접속 목록과 투표에 이 이름으로 표시됩니다',
+    roster.map(n=>`<button data-n="${esc(n)}"${d.on.includes(n)?' class="busy"':''}>${esc(n)}${d.on.includes(n)?`<small>${es&&n===myName?'지금 나':'접속 중'}</small>`:''}</button>`).join(''),
+    es?[['닫기',ungate]]:[]);
+}
+async function joinAs(name,force){
+  const r=await join({name,force:!!force});
+  if(!r)return pickName('연결하지 못했습니다. 잠시 뒤 다시 골라 주세요');
+  if(r.ok){myName=name;store.set('name',name);ungate();renderConn();return connect()}
+  if(r.why!=='taken')return pickName('명단에 없는 이름입니다. 다시 골라 주세요');
+  gate(`'${name}' 이름으로 이미 접속 중입니다`,'이전 연결을 종료하고 새로 연결하시겠습니까?','',[['취소',()=>pickName()],['확인',()=>joinAs(name,true),1]]);
+}
+// 서버가 연결을 끊었다: 같은 이름으로 다른 곳에서 접속했거나(kicked), 이름을 아직 고르지 않았다(need. 서버를 다시 띄운 뒤에도 온다)
+function away(d){
+  if(es){es.close();es=null}
+  if(d.need)return setTimeout(enter,isAdmin?2000:300);
+  closePop();closeMsg();$('dot').classList.add('off');$('conn').textContent='연결 종료됨';
+  gate('연결이 종료되었습니다',`다른 곳에서 '${d.kicked}' 이름으로 접속했습니다.`,'',[['이름 선택',()=>pickName()],['다시 연결',()=>joinAs(d.kicked),1]]);
+}
+async function rosterModal(){
+  if(!await getRoster())return;
+  $('rnames').value=roster.join('\n');$('lerr').textContent='';$('lmodal').style.display='flex';$('rnames').focus();
+}
+async function saveRoster(){
+  let r=null;
+  try{r=await (await fetch('/api/roster',{method:'POST',headers:{...ah(),'Content-Type':'application/json'},body:JSON.stringify({names:$('rnames').value.split(/[\n,]/)})})).json()}catch(e){}
+  if(!r||!r.ok){$('lerr').textContent=r?r.msg:'저장하지 못했습니다';return}
+  roster=r.names;$('lmodal').style.display='none';
 }
 async function copyText(t){
   try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(t);return true}}catch(e){}
@@ -2441,8 +2728,8 @@ async function histMenu(){
   });
 }
 // 팝업 메시지: 강사가 보낸 링크, 코드, 마크다운을 학생 화면에 띄운다
-let M=[],mseq=null,mSeen=+store.get('mseen',0)||0,mOn=flag('mpop',1),mShown=null,mRaw=false,cKind='code',cPicked=false;
-const KIND={link:'링크',code:'코드',md:'마크다운',text:'글'};
+let M=[],mseq=null,pseq=0,pollNew=false,pollWho=false,pollErr='',pollPick={},pollT=null,mSeen=+store.get('mseen',0)||0,mOn=flag('mpop',1),mShown=null,mRaw=false,cKind='code',cPicked=false;
+const KIND={link:'링크',code:'코드',md:'마크다운',text:'글',poll:'투표'};
 function setMOn(v){
   mOn=v;store.set('mpop',v?'1':'0');
   $('mtog').classList.toggle('on',v);$('mtog').textContent=v?'팝업 켬':'팝업 끔';
@@ -2454,9 +2741,14 @@ function renderMCount(){
 }
 function markRead(){if(M.length){mSeen=Math.max(mSeen,M[M.length-1].id);store.set('mseen',mSeen)}renderMCount()}
 async function onMsgs(first){
-  let r;try{r=await (await fetch('/api/msgs')).json()}catch(e){return}
+  let r;try{r=await (await fetch('/api/msgs?c='+enc(cid),{headers:ah()})).json()}catch(e){return}
   M=r.msgs||[];
-  if(mShown&&!M.some(m=>m.id===mShown))closeMsg();     // 강사가 지운 메시지
+  M.forEach(m=>{if(m.left!=null)m.endAt=Date.now()+m.left});
+  if(mShown){                                           // 강사가 지운 메시지는 닫고, 투표는 새 결과로 다시 그린다
+    const m=M.find(m=>m.id===mShown);
+    if(!m)closeMsg();else if(m.kind==='poll')paintMsg(m);
+  }
+  if(pollNew&&M.length&&M[M.length-1].kind==='poll'){pollNew=false;return showMsg(M[M.length-1])}     // 강사가 방금 보낸 투표는 결과 창을 연다
   const fresh=M.filter(m=>m.id>mSeen),last=fresh[fresh.length-1];
   renderMCount();
   if(!last||isAdmin)return;
@@ -2473,14 +2765,50 @@ function hlCode(t,lang){
   return esc(t);
 }
 async function showMsg(m){
-  mShown=m.id;mRaw=false;markRead();
+  mShown=m.id;mRaw=pollWho=false;pollErr='';markRead();
   if(m.kind==='md')await mdLibs();
   if(mShown!==m.id)return;
   $('mtime').textContent=KIND[m.kind]+' · '+fmt(m.id);
   paintMsg(m);closePop();$('mmodal').style.display='flex';
   const b=$('mbtns').querySelector('.big');if(b)b.focus();
 }
+// 투표: 학생은 끝나기 전까지 고르고 바꿀 수 있고, 결과는 끝난 뒤에 본다. 강사는 바로 본다
+const leftText=ms=>{const s=Math.max(0,Math.ceil(ms/1000));return s>=3600?Math.floor(s/3600)+'시간 '+Math.floor(s%3600/60)+'분':s>=60?Math.floor(s/60)+'분 '+s%60+'초':s+'초'};
+function pollTick(){
+  const m=M.find(x=>x.id===mShown),el=$('pleft');
+  if(!m||m.kind!=='poll'||!m.open||!m.endAt)return clearInterval(pollT);
+  if(el)el.textContent='남은 시간 '+leftText(m.endAt-Date.now())+' · ';
+  if(Date.now()>m.endAt+200){clearInterval(pollT);onMsgs(false)}
+}
+function paintPoll(m){
+  const q='<pre class="mtext pq">'+linkify(m.text)+'</pre>',left='<span id="pleft"></span>';
+  let btn='';
+  if(!isAdmin&&m.open){
+    const pick=pollPick[m.id]||(pollPick[m.id]=new Set(m.mine||[]));
+    $('mbody').innerHTML=q+'<div class="popts">'+m.opts.map((o,i)=>`<label class="popt"><input type="${m.multi?'checkbox':'radio'}" name="pv" value="${i}"${pick.has(i)?' checked':''}><span>${esc(o)}</span></label>`).join('')+
+      `</div><p class="pinfo">${left}${m.multi?'여러 개 고를 수 있습니다':'하나만 고를 수 있습니다'} · 강사에게는 누가 무엇을 골랐는지 보입니다</p>`+
+      (pollErr?`<p class="pinfo" style="color:var(--bad)">${esc(pollErr)}</p>`:m.mine?'<p class="pinfo" style="color:var(--ok)">투표했습니다. 끝나기 전까지 바꿀 수 있습니다</p>':'');
+    btn=`<button class="big on" data-a="vote">${m.mine?'다시 투표하기':'투표하기'}</button>`;
+  }else{
+    $('mbody').innerHTML=q+'<div class="popts">'+m.opts.map((o,i)=>{
+      const n=m.counts[i],p=m.voters?Math.round(n*100/m.voters):0;
+      return `<div class="pres${(m.mine||[]).includes(i)?' mine':''}"><div class="bar" style="width:${p}%"></div><div class="t"><span>${esc(o)}</span><b>${n}명 · ${p}%</b></div>${pollWho&&m.who?`<small>${esc(m.who[i].join(', ')||'없음')}</small>`:''}</div>`}).join('')+
+      `</div><p class="pinfo">${left}${m.open?'진행 중':'투표가 끝났습니다'} · ${m.voters}명 참여${m.multi?' · 중복 선택':''}</p>`+
+      (pollWho&&m.rest&&m.rest.length?`<p class="pinfo">아직 투표하지 않음: ${esc(m.rest.join(', '))}</p>`:'');
+    if(isAdmin)btn=`<button data-a="who">${pollWho?'이름 숨기기':'누가 골랐는지 보기'}</button>`+(m.open?'<button class="big on" data-a="end">투표 끝내기</button>':'');
+  }
+  $('mbtns').innerHTML=btn;
+  clearInterval(pollT);if(m.open&&m.endAt){pollTick();pollT=setInterval(pollTick,500)}
+}
+async function sendVote(m){
+  const pick=[...pollPick[m.id]||[]];
+  if(!pick.length){pollErr='항목을 골라 주세요';return paintMsg(m)}
+  let r=null;try{r=await (await fetch('/api/vote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({c:cid,id:m.id,pick})})).json()}catch(e){}
+  pollErr=!r?'보내지 못했습니다. 다시 눌러 주세요':r.ok?'':r.msg;
+  await onMsgs(false);
+}
 function paintMsg(m){
+  if(m.kind==='poll')return paintPoll(m);
   const b=$('mbody'),btn=[];
   if(m.kind==='link'&&/^https?:\/\//i.test(m.text)){
     const u=esc(m.text);
@@ -2520,24 +2848,36 @@ function guessKind(t){
   if(/^#{1,6}\s|^```|^\s*[-*+]\s|^>\s|\[[^\]\n]+\]\([^)\n]+\)|^\|.*\|\s*$/m.test(t))return 'md';
   return 'code';
 }
-function setKind(k){cKind=k;$('ckind').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.k===k));$('clang').style.visibility=k==='code'?'':'hidden'}
+function setKind(k){cKind=k;$('ckind').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.k===k));$('clang').style.visibility=k==='code'?'':'hidden';
+  const p=k==='poll';$('cpoll').style.display=p?'flex':'none';$('ctext').style.minHeight=p?'80px':'';$('ctext').placeholder=p?'투표 질문을 적으세요':'링크, 코드, 마크다운을 붙여 넣으세요. 종류는 내용을 보고 고르고, 위에서 바꿀 수 있습니다.'}
 function composeModal(){$('cerr').textContent='';setKind(cPicked?cKind:guessKind($('ctext').value));$('cmodal').style.display='flex';$('ctext').focus()}
 async function sendMsg(){
   const text=$('ctext').value;
   if(!text.trim()){$('cerr').textContent='보낼 내용을 넣으세요.';return}
   if(text.length>100000){$('cerr').textContent='너무 깁니다. 100,000자까지 보낼 수 있습니다.';return}
-  $('csend').disabled=true;
+  const body={kind:cKind,text,lang:$('clang').value};
+  if(cKind==='poll'){
+    body.opts=$('copt').value.split('\n').filter(x=>x.trim());body.multi=$('cmulti').checked;
+    body.secs=Math.round((+$('cmin').value||0)*60+(+$('csec').value||0));
+    if(body.opts.length<2){$('cerr').textContent='항목을 두 개 이상 적으세요.';return}
+    if($('cmin').validity.badInput||$('csec').validity.badInput||body.secs<0){$('cerr').textContent='제한 시간은 숫자로 적으세요.';return}
+  }
+  $('csend').disabled=true;pollNew=cKind==='poll';
   let r=null;
-  try{r=await (await fetch('/api/msg',{method:'POST',headers:{...ah(),'Content-Type':'application/json'},body:JSON.stringify({kind:cKind,text,lang:$('clang').value})})).json()}catch(e){}
-  $('csend').disabled=false;
+  try{r=await (await fetch('/api/msg',{method:'POST',headers:{...ah(),'Content-Type':'application/json'},body:JSON.stringify(body)})).json()}catch(e){}
+  $('csend').disabled=false;if(!r||!r.ok)pollNew=false;
   if(!r){$('cerr').textContent='보내지 못했습니다. 강사용 주소로 열었는지, 연결은 괜찮은지 확인하세요.';return}
   if(!r.ok){$('cerr').textContent=r.msg;return}
-  $('ctext').value='';$('clang').value='';cPicked=false;$('cmodal').style.display='none';
+  $('ctext').value=$('clang').value=$('copt').value=$('cmin').value=$('csec').value='';$('cmulti').checked=false;cPicked=false;$('cmodal').style.display='none';
 }
 async function viewerMenu(){
   if(!isAdmin||toggled($('viewers')))return;
   let vs;try{vs=(await (await fetch('/api/viewers',{headers:ah()})).json()).viewers}catch(e){return}
-  pop($('viewers'),'<div class="ph">접속 중 '+vs.length+'명</div>'+vs.map(v=>`<div class="mi plain"><span>${esc(v.name||'이름 없음')}</span><i>${esc(v.ip)} · ${esc(fmt(v.since))}</i></div>`).join(''),()=>{});
+  await getRoster();
+  const rest=roster.filter(n=>!vs.some(v=>v.name===n));
+  pop($('viewers'),'<div class="ph">접속 중 '+vs.length+'명</div>'+vs.map(v=>`<div class="mi plain"><span>${esc(v.name||'이름 없음')}</span><i>${esc(v.ip)} · ${esc(fmt(v.since))}</i></div>`).join('')+
+    (rest.length?`<div class="ph" style="max-width:340px;white-space:normal">미접속 ${rest.length}명: ${esc(rest.join(', '))}</div>`:'')+
+    `<div class="mi" data-r="1" style="border-top:1px solid var(--line);margin-top:4px"><span>학생 명단 (실명제 ${roster.length?'켬 · '+roster.length+'명':'끔'})</span></div>`,e=>{if(e.target.closest('[data-r]')){closePop();rosterModal()}});
 }
 async function joinModal(){
   const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname),url=local&&S.join?S.join:location.origin;
@@ -2633,10 +2973,21 @@ $('mx').onclick=closeMsg;
 $('mmodal').onclick=e=>{if(e.target===$('mmodal'))closeMsg()};
 $('mbtns').onclick=async e=>{
   const a=e.target.closest('[data-a]'),m=M.find(x=>x.id===mShown);if(!a||!m)return;
+  if(a.dataset.a==='vote')return sendVote(m);
+  if(a.dataset.a==='who'){pollWho=!pollWho;return paintMsg(m)}
+  if(a.dataset.a==='end')return post('/api/msg',{end:m.id});
   if(a.dataset.a==='raw'){mRaw=!mRaw;return paintMsg(m)}
   const was=a.dataset.l||(a.dataset.l=a.textContent),ok=await copyText(m.text);    // 두 번 눌러도 원래 이름으로 돌아오게
   a.textContent=ok?'복사됨 ✓':'복사 실패';clearTimeout(a._t);a._t=setTimeout(()=>{a.textContent=was},1500);
 };
+$('mbody').onchange=e=>{
+  if(e.target.name!=='pv')return;
+  pollPick[mShown]=new Set([...$('mbody').querySelectorAll('input[name=pv]:checked')].map(i=>+i.value));
+};
+$('glist').onclick=e=>{const b=e.target.closest('[data-n]');if(b){if(es&&b.dataset.n===myName)return ungate();joinAs(b.dataset.n)}};
+$('lcancel').onclick=()=>$('lmodal').style.display='none';
+$('lsave').onclick=saveRoster;
+$('copt').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendMsg()}};
 $('msend').onclick=composeModal;
 $('ckind').onclick=e=>{const b=e.target.closest('[data-k]');if(b){cPicked=true;setKind(b.dataset.k)}};
 $('ctext').oninput=()=>{if(!cPicked)setKind(guessKind($('ctext').value));$('cerr').textContent=''};
@@ -2652,7 +3003,7 @@ $('rx').onclick=()=>$('rmodal').style.display='none';
 $('rmodal').onclick=e=>{if(e.target===$('rmodal'))$('rmodal').style.display='none'};
 $('jclose').onclick=()=>$('modal').style.display='none';
 $('modal').onclick=e=>{if(e.target===$('modal'))$('modal').style.display='none'};
-$('me').onclick=nameModal;
+$('me').onclick=()=>pickName();                       // 실명제가 아니면 이름을 적는 창이 열린다
 $('nok').onclick=()=>setName($('nin').value);
 $('nskip').onclick=()=>setName(myName||'');
 $('nin').onkeydown=e=>{if(e.key==='Enter')setName($('nin').value)};
@@ -2669,6 +3020,7 @@ document.addEventListener('keydown',e=>{
     if(popFor)closePop();
     else if($('mmodal').style.display==='flex')closeMsg();
     else if($('cmodal').style.display==='flex')$('cmodal').style.display='none';
+    else if($('lmodal').style.display==='flex')$('lmodal').style.display='none';
     else if($('rmodal').style.display==='flex')$('rmodal').style.display='none';
     else if($('modal').style.display==='flex')$('modal').style.display='none';
     else if(document.activeElement===$('q')){$('q').value='';runSearch();$('q').blur()}
@@ -2722,8 +3074,7 @@ if(priv){setFollow(false);document.title=APP;fetch('/api/git').then(r=>r.json())
   if(adm){try{isAdmin=!!(await (await fetch('/api/admin',{headers:ah()})).json()).ok}catch(e){}}
   document.body.classList.toggle('admin',isAdmin);paintVer();
   renderMCount();
-  connect();
-  if(!priv&&!isAdmin&&myName===null)nameModal();     // 처음 들어온 학생에게만 이름을 묻는다
+  enter();
 })();
 </script></body></html>"""
 
@@ -2921,6 +3272,7 @@ def main(argv=None):
         HIST_DIR = DATA_DIR / "history" / sha(str(ROOT), 12)
         if not load_history():
             HIST_DIR = None
+    load_roster()
     files, dirs = scan()
     state["files"], state["dirs"] = files, dirs
     state["last"] = newest(files)

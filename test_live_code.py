@@ -447,6 +447,88 @@ class ServerTest(unittest.TestCase):
         send({"del": ms[-1]["id"]})
         self.assertEqual([m["id"] for m in self.get("/api/msgs")[1]["msgs"]], [m["id"] for m in ms[:-1]])
 
+    def events(self, cid, extra=""):
+        s = urllib.request.urlopen(self.base + f"/events?c={cid}{extra}", timeout=8)
+        self.addCleanup(s.close)
+        return s
+
+    @staticmethod
+    def until(stream, key):
+        while True:
+            line = stream.readline().decode()
+            if not line:
+                return None
+            if line.startswith("data: ") and key in json.loads(line[6:]):
+                return json.loads(line[6:])
+
+    def test_58_real_names(self):
+        join = lambda c, name, **k: self.get("/api/join", body=dict(k, c=c, name=name))[1]
+        self.assertEqual(self.get("/api/roster", body={"names": ["가나다"]})[0], 403)       # 학생은 명단을 못 바꾼다
+        self.assertTrue(self.get("/api/roster", admin=True, body={"names": [" 가나다 ", "라마바", "가나다", ""]})[1]["ok"])
+        self.addCleanup(self.get, "/api/roster", True, {"names": []})
+        self.assertEqual(self.get("/api/roster")[1], {"names": ["가나다", "라마바"], "on": []})
+        self.assertEqual(json.loads((self.data / "roster.json").read_text(encoding="utf-8"))["names"], ["가나다", "라마바"])
+        self.assertIsNotNone(self.until(self.events("r1", "&n=x&a=1"), "need"))              # 이름을 안 골랐고 강사도 아니다
+        self.assertEqual(join("r1", "모르는이름")["why"], "list")
+        self.assertTrue(join("r1", "가나다")["ok"])
+        a = self.events("r1")
+        self.assertIsNotNone(self.until(a, "init"))
+        self.assertEqual(self.get("/api/roster")[1]["on"], ["가나다"])
+        self.assertTrue(join("r1", "가나다")["ok"])                                          # 같은 브라우저는 다시 들어와도 된다
+        self.assertEqual(join("r2", "가나다"), {"ok": False, "why": "taken"})
+        self.assertIsNotNone(self.until(self.events("r2"), "need"))
+        self.assertTrue(join("r2", "가나다", force=True)["ok"])
+        self.assertEqual(self.until(a, "kicked"), {"kicked": "가나다"})                       # 이전 연결은 끊긴다
+        self.assertEqual(a.read().strip(), b"")
+        b = self.events("r2")
+        self.assertIsNotNone(self.until(b, "init"))
+        self.assertEqual(self.until(self.events("r1"), "kicked"), {"kicked": "가나다"})       # 끊긴 쪽이 저절로 다시 붙지 못한다
+        self.assertEqual(join("r1", "가나다")["why"], "taken")
+        self.assertTrue(self.get("/api/join", admin=True, body={"c": "t9"})[1]["ok"])
+        self.assertIn("pseq", self.until(self.events("t9", "&n=T&a=1"), "init"))             # 강사는 이름 없이 들어온다
+        self.assertIn("가나다", [v["name"] for v in self.get("/api/viewers", admin=True)[1]["viewers"]])
+        # 한 사람이 한 표. 이름을 안 고른 브라우저는 투표하지 못한다
+        self.assertTrue(self.get("/api/msg", admin=True, body={"kind": "poll", "text": "q", "opts": ["1", "2"]})[1]["ok"])
+        pid = self.get("/api/msgs")[1]["msgs"][-1]["id"]
+        self.assertFalse(self.get("/api/vote", body={"c": "r1", "id": pid, "pick": [0]})[1]["ok"])
+        self.assertTrue(self.get("/api/vote", body={"c": "r2", "id": pid, "pick": [0]})[1]["ok"])
+        m = self.get("/api/msgs", admin=True)[1]["msgs"][-1]
+        self.assertEqual((m["who"], m["rest"]), ([["가나다"], []], ["라마바"]))
+        self.get("/api/roster", admin=True, body={"names": ["라마바"]})                      # 명단에서 빠지면 다시 골라야 한다
+        self.assertIsNotNone(self.until(b, "need"))
+
+    def test_59_polls(self):
+        send = lambda **k: self.get("/api/msg", admin=True, body=dict({"kind": "poll", "text": "질문", "opts": ["가", "나", "다"]}, **k))[1]
+        last = lambda c="", admin=False: self.get("/api/msgs?c=" + c, admin=admin)[1]["msgs"][-1]
+        vote = lambda c, pick, pid: self.get("/api/vote", body={"c": c, "id": pid, "pick": pick})[1]["ok"]
+        for bad in ({"opts": ["가"]}, {"opts": ["가", " 가 "]}, {"opts": "가나"}, {"opts": ["a", 1]}, {"secs": 1}, {"secs": "9"},
+                    {"text": " "}, {"opts": [str(i) for i in range(21)]}):
+            self.assertFalse(send(**bad)["ok"], bad)
+        self.assertTrue(send()["ok"])
+        pid = last()["id"]
+        for bad in ([], [0, 1], [3], [-1], [True], "0", None):                               # 하나만 고르는 투표
+            self.assertFalse(vote("p1", bad, pid), bad)
+        self.assertTrue(vote("p1", [0], pid) and vote("p1", [1], pid) and vote("p2", [1], pid))   # 바꿔도 한 표
+        m = last("p1")
+        self.assertEqual((m["mine"], m["open"], m["left"]), ([1], True, None))
+        self.assertFalse({"counts", "who", "voters"} & m.keys())                             # 끝나기 전에는 학생에게 결과를 주지 않는다
+        self.assertEqual((last(admin=True)["counts"], last(admin=True)["voters"]), ([0, 2, 0], 2))
+        self.assertEqual(self.get("/api/msg", body={"end": pid})[0], 403)
+        self.get("/api/msg", admin=True, body={"end": pid})
+        m = last("p3")
+        self.assertEqual((m["open"], m["counts"], m["mine"]), (False, [0, 2, 0], None))
+        self.assertNotIn("who", m)                                                           # 누가 골랐는지는 강사만 본다
+        self.assertFalse(vote("p3", [0], pid))
+        self.assertTrue(send(multi=True, secs=5)["ok"])                                      # 중복 선택과 제한 시간
+        pid = last()["id"]
+        self.assertTrue(vote("p1", [2, 0, 2], pid))
+        self.assertTrue(0 < last()["left"] <= 5000)
+        self.wait(lambda: not last()["open"], "제한 시간이 지나도 끝나지 않습니다", 8)
+        self.assertEqual(last("p1")["counts"], [1, 0, 1])
+        self.assertFalse(vote("p2", [0], pid))
+        self.get("/api/msg", admin=True, body={"del": pid})
+        self.assertFalse(vote("p2", [0], pid))
+
     def test_56_env_files_only_when_the_teacher_turns_it_on(self):
         names = lambda: [f[0] for f in self.get("/api/state")[1]["files"]]
         self.assertEqual(self.get("/api/env", body={"on": True})[0], 403)                 # 학생은 켤 수 없다
