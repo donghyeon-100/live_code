@@ -6,7 +6,7 @@ PlayLab은 확장에 단축키도, 옆 막대 밖의 화면도 주지 않는다.
     여기 보세요   편집기에서 보여 줄 부분을 복사(⌘C / Ctrl+C)한 뒤 누른다
     지우기        여기 보세요를 지운다
     일시정지      학생 화면을 멈춘다 / 다시 보낸다
-    팝업          글을 적어 접속자 전체에 띄운다
+    팝업          글이나 투표를 접속자 전체에 띄운다. 투표 결과는 작은 창에 바로 보인다
     따라가기      편집기에서 파일을 옮기면 학생에게 알린다
 
 단축키로 쓰려면 이 파일을 --do 로 부른다. 막대가 떠 있는 동안만 된다.
@@ -82,6 +82,27 @@ def do(name: str) -> int:
     except RuntimeError as e:
         print(e)
         return 1
+
+
+def poll_body(question: str, options: str, minutes: str, seconds: str, multi: bool):
+    """적은 것을 보낼 투표로 만든다. (투표, None) 또는 (None, 고칠 점)"""
+    opts = list(dict.fromkeys(" ".join(o.split()) for o in options.splitlines() if o.strip()))
+    if not question.strip():
+        return None, "질문을 적어 주세요"
+    if len(opts) < 2:
+        return None, "서로 다른 항목을 두 개 이상 적어 주세요"
+    try:
+        secs = int(minutes.strip() or 0) * 60 + int(seconds.strip() or 0)
+    except ValueError:
+        return None, "제한 시간은 숫자로 적어 주세요"
+    if secs and not 5 <= secs <= 86400:
+        return None, "제한 시간은 5초부터 24시간까지 됩니다"
+    return {"kind": "poll", "text": question, "opts": opts, "multi": bool(multi), "secs": secs}, None
+
+
+def left_text(ms) -> str:
+    s = max(0, int(-(-ms // 1000)))
+    return f"{s // 60}분 {s % 60}초" if s >= 60 else f"{s}초"
 
 
 # ── 한글 입력 ────────────────────────────────────────────────────────────────
@@ -264,6 +285,18 @@ def main() -> int:
             q.put(("said", str(e), "err"))
         poll()
 
+    def ask_poll(body):                      # 투표는 서버가 받아 준 뒤에 창을 닫는다. 적은 것이 사라지지 않게
+        try:
+            q.put(("poll_sent", True, call(port, key, "msg", body).get("message") or ""))
+        except RuntimeError as e:
+            q.put(("poll_sent", False, str(e)))
+
+    def get_poll():
+        try:
+            q.put(("poll", call(port, key, "poll", timeout=3).get("poll")))
+        except RuntimeError:
+            pass
+
     def poll():
         try:
             q.put(("state", call(port, key, "state", timeout=3)))
@@ -386,7 +419,90 @@ def main() -> int:
             root.after_cancel(back["t"])
         back["t"] = root.after(9000 if kind == "err" else 5000, calm)
 
-    pop = {"w": None}
+    pop = {"w": None, "fail": None}
+    res = {"w": None, "sig": None, "data": None, "end": None}
+
+    def place(w):
+        # 막대가 있는 모니터에, 막대 바로 아래에 띄운다. 자리를 정하지 않으면 Windows는 늘 주 모니터에 띄운다
+        w.update_idletasks()
+        bar = (root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height())
+        x, y = popup_spot(bar, (w.winfo_reqwidth(), w.winfo_reqheight()),
+                          work_area(bar[0] + bar[2] // 2, bar[1] + bar[3] // 2), gap=px(6), title=px(32))
+        w.geometry(f"+{x}+{y}")
+
+    def results():                           # 가장 최근 투표의 결과 창. tick이 새 결과를 가져온다
+        if res["w"] is not None and res["w"].winfo_exists():
+            res["w"].lift()
+        else:
+            w = res["w"] = tk.Toplevel(root)
+            w.title("투표 결과")
+            w.attributes("-topmost", True)
+            w.withdraw()
+            w.resizable(False, False)
+            w.bind("<Escape>", lambda _e: w.destroy())
+            res.update(sig=None, data=None, end=None, who=tk.BooleanVar(w, False), box=None, info=None)
+        work(get_poll)
+
+    def paint_left():
+        w, p = res["w"], res["data"]
+        if w is None or not w.winfo_exists() or not p:
+            return
+        text = ("진행 중" if p["open"] else "투표가 끝났습니다") + f" · {p.get('voters', 0)}명 참여"
+        if p["open"] and res["end"]:
+            text += " · 남은 시간 " + left_text((res["end"] - time.monotonic()) * 1000)
+        if res["info"].cget("text") != text:
+            res["info"].config(text=text)
+
+    def paint_poll(p):
+        w = res["w"]
+        if w is None or not w.winfo_exists():
+            return
+        if not p:                            # 지웠거나 아직 보낸 투표가 없다
+            w.destroy()
+            say("보낸 투표가 없습니다", "err")
+            return
+        res["data"], names = p, res["who"].get()
+        res["end"] = time.monotonic() + p["left"] / 1000 if p.get("left") is not None else None
+        sig = json.dumps([p["id"], p["open"], p.get("who"), p.get("rest"), names])
+        if sig != res["sig"]:
+            first, res["sig"] = res["sig"] is None, sig
+            if res["box"] is not None:
+                res["box"].destroy()
+            wide = px(340)
+            box = res["box"] = ttk.Frame(w, padding=px(10))
+            box.pack(fill="both", expand=True)
+            ttk.Label(box, text=p["text"][:300], font=f_b, wraplength=wide, justify="left").pack(anchor="w")
+            res["info"] = ttk.Label(box, font=f_ui)
+            res["info"].pack(anchor="w", pady=(px(2), px(6)))
+            for i, o in enumerate(p["opts"]):
+                n = p["counts"][i]
+                rate = n / p["voters"] if p.get("voters") else 0
+                line = ttk.Frame(box)
+                line.pack(fill="x", pady=(px(4), 0))
+                ttk.Label(line, text=f"{n}명 · {round(rate * 100)}%", font=f_b).pack(side="right", anchor="n")
+                ttk.Label(line, text=o, font=f_ui, wraplength=wide - px(90), justify="left").pack(side="left")
+                c = tk.Canvas(box, width=wide, height=px(6), bg="#d5d8e0", highlightthickness=0)
+                c.pack(anchor="w", pady=(px(2), 0))
+                if n:
+                    c.create_rectangle(0, 0, int(wide * rate), px(6), fill=ACC, width=0)
+                if names and n:
+                    ttk.Label(box, text=", ".join(p["who"][i]), font=f_ui, wraplength=wide, justify="left").pack(anchor="w")
+            if names and p.get("rest"):
+                ttk.Label(box, text="아직 투표하지 않음: " + ", ".join(p["rest"]), font=f_ui, wraplength=wide,
+                          justify="left").pack(anchor="w", pady=(px(8), 0))
+            foot = ttk.Frame(box)
+            foot.pack(fill="x", pady=(px(10), 0))
+            ttk.Checkbutton(foot, text="누가 골랐는지 보기", variable=res["who"], command=lambda: paint_poll(res["data"])).pack(side="left")
+            if p["open"]:
+                b = ttk.Button(foot, text="투표 끝내기", command=lambda: work(ask, "pollend", {"id": p["id"]}))
+            else:
+                b = ttk.Button(foot, text="닫기", command=w.destroy)
+            b.pack(side="right")
+            if first:
+                place(w)
+                w.deiconify()
+                w.lift()
+        paint_left()
 
     def popup():                             # 팝업 메시지를 적는 작은 창
         if pop["w"] is not None and pop["w"].winfo_exists():
@@ -397,8 +513,51 @@ def main() -> int:
         w.attributes("-topmost", True)
         w.withdraw()                             # 자리를 정한 뒤에 보인다(아래 place_popup)
         t = tk.Text(w, width=46, height=7, undo=True, font=f_ui, padx=px(6), pady=px(6))
-        t.pack(padx=px(8), pady=(px(8), px(4)), fill="both", expand=True)
+        kind = tk.StringVar(w, "text")
+        head = ttk.Frame(w)
+        head.pack(fill="x", padx=px(8), pady=(px(8), 0))
+        for name, value in (("메시지", "text"), ("투표", "poll")):
+            ttk.Radiobutton(head, text=name, value=value, variable=kind, command=lambda: switch()).pack(side="left", padx=(0, px(12)))
+        ask_l = ttk.Label(w, text="질문", font=f_ui)
+        t.pack(padx=px(8), pady=px(4), fill="both", expand=True)
+        # 투표를 골랐을 때만 보이는 칸
+        pf = ttk.Frame(w)
+        ttk.Label(pf, text="항목 (한 줄에 하나씩)", font=f_ui).pack(anchor="w")
+        to = tk.Text(pf, width=46, height=5, undo=True, font=f_ui, padx=px(6), pady=px(6))
+        to.pack(fill="both", expand=True, pady=(px(2), px(4)))
+        opt = ttk.Frame(pf)
+        opt.pack(fill="x")
+        multi = tk.BooleanVar(w, False)
+        ttk.Checkbutton(opt, text="중복 선택 허용", variable=multi).pack(side="left")
+        e_min, e_sec = ttk.Entry(opt, width=4, font=f_ui, justify="right"), ttk.Entry(opt, width=3, font=f_ui, justify="right")
+        for x in (ttk.Label(opt, text="초 (비우면 없음)", font=f_ui), e_sec, ttk.Label(opt, text="분", font=f_ui), e_min,
+                  ttk.Label(opt, text="제한 시간", font=f_ui)):
+            x.pack(side="right", padx=(px(3), 0))
+        low = ttk.Frame(pf)
+        low.pack(fill="x", pady=(px(4), 0))
+        ttk.Button(low, text="최근 투표 결과", command=lambda: results()).pack(side="right")
+        err = tk.Label(low, text="", fg="#c0392b", font=f_ui, wraplength=px(230), justify="left")
+        err.pack(side="left")
         foot = ttk.Frame(w)
+
+        def switch():
+            if kind.get() == "poll":
+                t.config(height=3)
+                ask_l.pack(before=t, anchor="w", padx=px(8), pady=(px(6), 0))
+                pf.pack(before=foot, fill="both", expand=True, padx=px(8), pady=(0, px(4)))
+            else:
+                t.config(height=7)
+                ask_l.pack_forget()
+                pf.pack_forget()
+            w.geometry("")                       # 내용에 맞는 크기로 되돌린다
+            place(w)
+            t.focus_set()
+
+        def fail(text):
+            if w.winfo_exists():
+                err.config(text=text)
+                b_send.config(state="normal")
+        pop["fail"] = fail
         foot.pack(fill="x", padx=px(8), pady=(0, px(8)))
         ttk.Label(foot, text=("⌘" if MAC else "Ctrl+") + "Enter로 보내기", font=f_ui).pack(side="left")
 
@@ -409,6 +568,15 @@ def main() -> int:
             if not w.winfo_exists():
                 return
             text = t.get("1.0", "end-1c")
+            if kind.get() == "poll":
+                if str(b_send.cget("state")) == "disabled":      # 이미 보내는 중
+                    return
+                body, why = poll_body(text, to.get("1.0", "end-1c"), e_min.get(), e_sec.get(), multi.get())
+                if why:
+                    return fail(why)
+                err.config(text="")
+                b_send.config(state="disabled")
+                return work(ask_poll, body)
             if not text.strip():
                 return
             w.destroy()
@@ -424,19 +592,19 @@ def main() -> int:
                 w.after(80, really)
             return "break"
 
-        def newline():
-            if w.winfo_exists():
-                t.insert("insert", "\n")
-                t.see("insert")
+        def newline(box):
+            if box.winfo_exists():
+                box.insert("insert", "\n")
+                box.see("insert")
 
-        def lost_return(cmd):
+        def lost_return(cmd, box):
             # mac이 버린 Enter를 대신 한다. Enter가 눌려 있는 것이 확인될 때만 한다
             if not MAC:
                 return
             down = return_down()
             if down:
                 ime["down"] = True
-                t.after(1, send if cmd else newline)
+                box.after(1, send if cmd else lambda: newline(box))
             elif down is None:                   # 알 수 없으면 Enter를 뗄 때 본다(ret_up)
                 ime["cmd" if cmd else "at"] = time.monotonic()
 
@@ -448,19 +616,19 @@ def main() -> int:
 
         def keys(e):
             if from_ime(e):                      # ⌘·Ctrl을 누른 채 확정된 글자. 글 칸이 버리므로 직접 넣는다
-                t.insert("insert", e.char)
-                lost_return(True)
+                e.widget.insert("insert", e.char)
+                lost_return(True, e.widget)
                 return "break"
             k, plain = (e.keysym or "").lower(), True
             if not (len(k) == 1 and "a" <= k <= "z"):
                 plain = False
                 k = HAN.get(e.char or "") or (MACKEY.get((e.keycode >> 24) & 0xFF) if MAC and e.keycode > 0xFFFFFF else None)
             if k == "a":
-                t.tag_add("sel", "1.0", "end-1c")
-                t.mark_set("insert", "end-1c")
+                e.widget.tag_add("sel", "1.0", "end-1c")
+                e.widget.mark_set("insert", "end-1c")
                 return "break"
             if k in ACT and (not plain or e.keysym != k):       # 보통 때는 Tk가 알아서 한다. 못 알아듣는 때만 대신 한다
-                t.event_generate(ACT[k])
+                e.widget.event_generate(ACT[k])
                 return "break"
             return None
 
@@ -468,7 +636,7 @@ def main() -> int:
             if e.keysym in ("Return", "KP_Enter"):
                 ime["down"] = True
             elif MAC and not ime["mark"] and from_ime(e):       # 조합이 끝나 확정된 글자(이 뒤에 글 칸이 넣는다)
-                lost_return(False)
+                lost_return(False, e.widget)
 
         def ret_up(e):
             # Enter가 눌려 있는지 알 수 없었던 때의 대비. 누른 것은 못 보고 뗀 것만 봤으면 mac이 버린 것이다
@@ -479,27 +647,34 @@ def main() -> int:
             if now - ime["cmd"] < 1.5:
                 send()
             elif now - ime["at"] < 1.5:
-                newline()
+                newline(e.widget)
             ime["cmd"] = ime["at"] = 0.0
 
         def mark(on):
             ime["mark"] = on
-        t.bind("<<TkStartIMEMarkedText>>", lambda _e: mark(True), add="+")
-        t.bind("<<TkEndIMEMarkedText>>", lambda _e: mark(False), add="+")
-        t.bind("<KeyPress>", typed)
-        t.bind("<KeyRelease-Return>", ret_up)
-        t.bind("<KeyRelease-KP_Enter>", ret_up)
-        t.bind("<Command-KeyPress>" if MAC else "<Control-KeyPress>", keys)
-        ttk.Button(foot, text="보내기", command=send).pack(side="right")
+        enter = "<Command-Return>" if MAC else "<Control-Return>"
+
+        def tab(e):                              # 투표에서는 Tab으로 다음 칸에 간다
+            if kind.get() == "poll":
+                e.widget.tk_focusNext().focus_set()
+                return "break"
+            return None
+        for box in (t, to):
+            box.bind("<<TkStartIMEMarkedText>>", lambda _e: mark(True), add="+")
+            box.bind("<<TkEndIMEMarkedText>>", lambda _e: mark(False), add="+")
+            box.bind("<KeyPress>", typed)
+            box.bind("<KeyRelease-Return>", ret_up)
+            box.bind("<KeyRelease-KP_Enter>", ret_up)
+            box.bind("<Command-KeyPress>" if MAC else "<Control-KeyPress>", keys)
+            box.bind("<Tab>", tab)
+            box.bind(enter, send)
+        for box in (e_min, e_sec):
+            box.bind(enter, send)
+        b_send = ttk.Button(foot, text="보내기", command=send)
+        b_send.pack(side="right")
         ttk.Button(foot, text="취소", command=w.destroy).pack(side="right", padx=4)
-        t.bind("<Command-Return>" if MAC else "<Control-Return>", send)
         w.bind("<Escape>", lambda _e: w.destroy())
-        # 막대가 있는 모니터에, 막대 바로 아래에 띄운다. 자리를 정하지 않으면 Windows는 늘 주 모니터에 띄운다
-        w.update_idletasks()
-        bar = (root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height())
-        x, y = popup_spot(bar, (w.winfo_reqwidth(), w.winfo_reqheight()),
-                          work_area(bar[0] + bar[2] // 2, bar[1] + bar[3] // 2), gap=px(6), title=px(32))
-        w.geometry(f"+{x}+{y}")
+        place(w)
         w.deiconify()
         w.lift()
         t.focus_set()
@@ -512,6 +687,16 @@ def main() -> int:
                     return root.destroy()
                 if m[0] == "said":
                     say(m[1], m[2])
+                elif m[0] == "poll_sent":
+                    if m[1]:
+                        say(m[2])
+                        if pop["w"] is not None and pop["w"].winfo_exists():
+                            pop["w"].destroy()
+                        results()
+                    elif pop["fail"]:
+                        pop["fail"](m[2])
+                elif m[0] == "poll":
+                    paint_poll(m[1])
                 elif m[0] == "do":           # Windows 단축키
                     work(ask, *DO[m[1]])
                 elif m[0] == "lost":
@@ -532,10 +717,13 @@ def main() -> int:
                         say(str(n.get("text") or ""), str(n.get("kind") or "ok"))
         except queue.Empty:
             pass
+        paint_left()
         root.after(120, pump)
 
     def tick():
         work(poll)
+        if res["w"] is not None and res["w"].winfo_exists():
+            work(get_poll)
         if root.winfo_viewable():
             keep_on_top(root)                # 항상 위가 풀렸거나 덮였으면 다시 올린다
         root.after(1500, tick)

@@ -211,6 +211,14 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     br = await lc("host/pause", { toggle: true }); ok((await status(hp)).paused === false, "막대: 한 번 더 누르면 재개");
     await lc("host/msg", { text: "https://example.com/a" }); await lc("host/msg", { text: "# 제목\n- 하나" });
     const bm = (await tab("/api/msgs")).j.msgs.map((x) => x.kind); ok(bm.includes("link") && bm.includes("md"), "막대: 팝업 종류를 내용을 보고 고름 (" + bm.join(",") + ")");
+    ok((await lc("host/poll")).j.poll === null, "막대: 보낸 투표가 없으면 비어 있음");
+    br = await lc("host/msg", { kind: "poll", text: "질문", opts: ["가"] }); ok(br.status === 400 && /2개/.test(br.j.message), "막대: 투표가 잘못되면 이유를 알림");
+    br = await lc("host/msg", { kind: "poll", text: "질문", opts: ["가", "나"], multi: true, secs: 60 }); let po = (await lc("host/poll")).j.poll;
+    ok(/투표를 보냈/.test(br.j.message) && po.open && po.multi && po.left > 50000 && po.counts.join() === "0,0" && po.who.length === 2, "막대: 투표를 보내고 결과를 봄");
+    ok((await hostOn()).poll.id === po.id, "강사: 옆 막대에도 투표 결과가 보임");
+    await next("done", () => handler({ t: "hostPollEnd", id: po.id })); ok((await lc("host/poll")).j.poll.open === false, "강사: 옆 막대에서 투표 끝내기");
+    await next("done", () => handler({ t: "hostMsg", kind: "poll", text: "둘째", opts: ["1", "2"] })); po = (await lc("host/poll")).j.poll;
+    await lc("host/pollend", { id: po.id }); po = (await lc("host/poll")).j.poll; ok(po.text === "둘째" && po.open === false && !po.multi, "막대: 투표 끝내기");
     await lc("host/follow", { on: true }); ok(state.follow === true && (await lc("host/state")).j.follow === true, "막대: 따라가기 켬"); await lc("host/follow", { on: false });
     ok((await lc("host/point", { clear: true })).status === 200 && (await stNow()).point === null, "막대: 여기 보세요 지우기");
     // 단축키용: host_bar.pyw --do … 는 막대가 적어 둔 주소로 한 가지 일을 시킨다

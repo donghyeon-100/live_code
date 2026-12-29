@@ -844,6 +844,17 @@ class BarPlacementTest(unittest.TestCase):
         self.assertFalse(up(True, 20, 10, False, "#32768"))              # 펼쳐진 메뉴
         self.assertFalse(up(True, None, 10, False, ""))                  # 알 수 없으면 건드리지 않는다
 
+    def test_poll_body(self):
+        make = self.bar.poll_body
+        self.assertEqual(make("질문", " 가 \n\n나\n가", "1", "30", True),
+                         ({"kind": "poll", "text": "질문", "opts": ["가", "나"], "multi": True, "secs": 90}, None))
+        self.assertEqual(make("q", "a\nb", "", " ", False)[0]["secs"], 0)
+        for bad in ((" ", "a\nb", "", ""), ("q", "a\na", "", ""), ("q", "a\nb", "x", ""), ("q", "a\nb", "", "3"), ("q", "a\nb", "-1", "")):
+            body, why = make(*bad, False)
+            self.assertIsNone(body, bad)
+            self.assertTrue(why)
+        self.assertEqual((self.bar.left_text(59_100), self.bar.left_text(20), self.bar.left_text(-5)), ("1분 0초", "1초", "0초"))
+
     def test_popup_follows_the_bar_when_monitor_is_unknown(self):
         self.assertEqual(self.bar.popup_spot((5000, 300, 416, 33), (352, 164), None), (5000, 339))   # mac 등
 
