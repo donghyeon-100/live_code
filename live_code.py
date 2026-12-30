@@ -56,6 +56,10 @@ DATA_HEAD = 200_000         # 큰 표에서 화면에 보여 줄 글자 수
 IMG_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
              ".webp": "image/webp", ".svg": "image/svg+xml", ".bmp": "image/bmp"}
 IMG_MAX_BYTES = 20_000_000
+# 엑셀. 목록에 나오고 받을 수 있지만 화면에서는 볼 수 없다. 저장해도 따라가는 학생 화면을 옮기지 않는다(그림과 같다)
+XLS_SUFFIX = {".xlsx", ".xls", ".xlsm", ".xlsb"}
+XLS_MAX_BYTES = 100_000_000
+QUIET_SUFFIX = XLS_SUFFIX | IMG_TYPES.keys()
 NB_MAX_BYTES = 15_000_000   # 노트북은 출력 이미지 때문에 크다
 MAX_HITS = 200
 
@@ -82,8 +86,12 @@ LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; 
 
 # 버전과 업데이트 내역. 새 버전을 낼 때 VERSION을 올리고 RELEASES 맨 위에 한 덩어리를 더한다.
 # 화면의 "업데이트 내역"과 GitHub 릴리즈 글(--release-notes)이 모두 이 목록에서 나온다
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 RELEASES = [
+    {"v": "1.12.0", "date": "2026-12-31", "title": "엑셀 파일 공유", "items": [
+        "엑셀 파일(xlsx, xls, xlsm, xlsb)이 100MB까지 목록에 나오고 받을 수 있습니다. 전에는 300KB가 넘으면 빠졌습니다",
+        "화면에서 볼 수 없는 파일을 누르면 내려받기 단추가 나옵니다",
+    ]},
     {"v": "1.11.0", "date": "2026-12-30", "title": "학생 명단 추가·수정", "items": [
         "학생 명단에서 이름을 한 명씩 추가, 수정, 삭제할 수 있습니다. 강사 화면 왼쪽 아래의 접속 인원을 누르면 나옵니다",
         "이름을 고쳐도 접속 중인 학생은 끊기지 않고, 낸 투표와 답도 그대로 남습니다",
@@ -198,6 +206,8 @@ lib_lock = threading.Lock()
 lib_cache = {}                   # 경로 -> (bytes, gzip)
 lib_failed = {}                  # 경로 -> 마지막으로 실패한 시각
 
+big_lock = threading.Lock()
+big_file = (None, b"", "")       # 마지막으로 받아 간 큰 파일: ((경로, 시각, 크기), 내용, sha256)
 zip_lock = threading.Lock()
 pick_lock = threading.Lock()     # 폴더 고르기 창은 한 번에 하나만
 zip_cache = {"version": None, "path": None}
@@ -217,7 +227,7 @@ def suffix(name: str) -> str:
 def name_ok(name: str) -> bool:
     if is_env(name):             # 강사가 켰을 때만 보인다(share_env). 키·인증서 파일은 켜도 빠진다
         return SHARE_ENV
-    if name in EXCLUDE_NAMES:
+    if name in EXCLUDE_NAMES or name.startswith("~$"):      # ~$는 엑셀·워드가 파일을 여는 동안 만드는 임시 파일
         return False
     ext = suffix(name)
     if PRIVATE and ext in (".png", ".jpg", ".jpeg", ".gif"):
@@ -231,12 +241,14 @@ def size_limit(name: str) -> int:
         return NB_MAX_BYTES
     if ext in IMG_TYPES:
         return IMG_MAX_BYTES
+    if ext in XLS_SUFFIX:
+        return XLS_MAX_BYTES
     return DATA_MAX_BYTES if ext in DATA_SUFFIX else MAX_BYTES
 
 
 def newest(files):
-    """처음에 보여 줄, 가장 최근에 저장한 파일. 그림은 다른 파일이 없을 때만 고른다."""
-    return max(files, key=lambda k: (suffix(k) not in IMG_TYPES, files[k][0]), default=None)
+    """처음에 보여 줄, 가장 최근에 저장한 파일. 그림과 엑셀은 다른 파일이 없을 때만 고른다."""
+    return max(files, key=lambda k: (suffix(k) not in QUIET_SUFFIX, files[k][0]), default=None)
 
 
 def scan():
@@ -319,8 +331,8 @@ def watcher():
             structure = files.keys() != old.keys() or dirs != old_dirs
             state["files"], state["dirs"] = files, dirs
             state["version"] += 1
-            docs = [k for k in changed if suffix(k) not in IMG_TYPES]
-            if docs:             # 그림이 저장됐다고(plt.savefig 등) 따라가는 학생 화면을 옮기지 않는다
+            docs = [k for k in changed if suffix(k) not in QUIET_SUFFIX]
+            if docs:             # 그림이나 엑셀이 저장됐다고(plt.savefig, to_excel 등) 따라가는 학생 화면을 옮기지 않는다
                 state["last"] = docs[-1]
             log.append((state["version"], [(k, files[k][0] // 1_000_000) for k in changed], structure))
             cond.notify_all()
@@ -638,6 +650,8 @@ def build(rel: str, sig, strict: bool):
         return None
     if suffix(rel) in IMG_TYPES:
         return Version(sig, "img")
+    if suffix(rel) in XLS_SUFFIX:
+        return Version(sig, "x")
     try:
         data = p.read_bytes()
     except OSError:              # 편집기가 쓰는 중이면 윈도우에서는 잠겨 있을 수 있다
@@ -826,6 +840,8 @@ def doc_payload(ver: Version, base, cut=False):
     if ver.kind == "nb":
         d["lang"] = ver.lang
         d["cells"] = mark_cells(base.cells, ver.cells) if base and base.kind == "nb" else ver.cells
+    elif ver.kind == "x":        # 화면에서 볼 수 없는 파일. 크기만 알려 준다
+        d["size"] = ver.sig[1]
     elif ver.kind == "text":
         d["text"] = ver.text
         if cut:
@@ -1004,6 +1020,22 @@ def prefetch():
     state["offline"] = all([lib_bytes(p) is not None for p in LIBS])
 
 
+def read_shared(p: Path):
+    """받아 갈 파일의 (내용, sha256). 큰 파일은 하나만 메모리에 두고 같이 쓴다. 여럿이 한꺼번에 받아도 그만큼 늘어나지 않는다.
+    파일을 연 채로 보내지 않는다. Windows에서는 그동안 강사가 저장하지 못할 수 있다."""
+    global big_file
+    with big_lock:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        if big_file[0] == key:
+            return big_file[1:]
+        data = p.read_bytes()
+        got = (data, hashlib.sha256(data).hexdigest())
+        if len(data) > 1_000_000:
+            big_file = (key, *got)
+        return got
+
+
 def write_zip(items) -> str:
     """(공유 폴더 기준 경로, zip 안의 이름)들을 임시 zip으로 묶는다. 공유에서 빠지는 파일은 safe_path가 거른다."""
     fd, tmp = tempfile.mkstemp(prefix="live_code_", suffix=".zip")
@@ -1012,8 +1044,8 @@ def write_zip(items) -> str:
             p = safe_path(rel)
             if p is None:
                 continue
-            try:
-                z.write(p, arcname=name)
+            try:                 # 그림과 엑셀은 이미 압축돼 있다. 또 압축하면 시간만 걸린다
+                z.write(p, arcname=name, compress_type=zipfile.ZIP_STORED if suffix(rel) in QUIET_SUFFIX else None)
             except (OSError, ValueError):
                 pass
     return tmp
@@ -1486,6 +1518,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.img(arg("path"), arg("name"))
         if route == "/api/raw":
             return self.raw(arg("path"))
+        if route == "/api/sum":
+            return self.raw(arg("path"), only_sum=True)
         if route == "/api/zip":
             return self.zip()
         if route == "/api/dirzip":     # /api/zip으로 시작하면 옛 확장이 "전체 받기"로 알아듣는다. 이름을 바꾸지 말 것
@@ -1606,7 +1640,7 @@ class Handler(BaseHTTPRequestHandler):
         ver = find_version(rel, vid) if vid else self.current(rel)
         with cond:
             shared = rel in state["files"]
-        if ver is None or ver.kind == "x" or not shared:
+        if ver is None or not shared:
             return self.not_found()
         raw, gz = doc_payload(ver, pick_base(rel, ver), is_cut(rel, ver.sig))
         self.send(200, raw, "application/json; charset=utf-8", gz=gz)
@@ -1655,16 +1689,19 @@ class Handler(BaseHTTPRequestHandler):
     def attach(self, name):
         return ("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name))
 
-    def raw(self, rel):
+    def raw(self, rel, only_sum=False):
+        """파일을 그대로 준다. only_sum이면 내용 대신 sha256만 준다(확장이 내 파일과 같은지 볼 때)."""
         if state["paused"]:
             return self.send(423, "일시정지 중에는 내려받을 수 없습니다")
         p = safe_path(rel)
         try:
             if p is None or p.stat().st_size > size_limit(p.name):
                 return self.not_found()
-            data = p.read_bytes()
+            data, digest = read_shared(p)
         except OSError:
             return self.not_found()
+        if only_sum:
+            return self.send_json({"sha256": digest, "size": len(data)})
         self.send(200, data, "application/octet-stream", headers=(self.attach(p.name),))
 
     def zip(self):
@@ -1922,6 +1959,10 @@ body.env #envb{border-color:var(--bad);color:var(--bad)}
 body.admin #pause{display:inline-block}
 body.paused #pause{border-color:var(--warn);color:var(--warn)}
 #pic{display:none;padding:14px;text-align:center}
+#pic .nov{margin:12vh auto 0;max-width:420px;padding:28px 20px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+#pic .nov b{display:block;font-size:16px;word-break:break-all}
+#pic .nov p{color:var(--mut);margin:8px 0 18px}
+#pic .nov a.big{height:40px;padding:0 22px;font-weight:700}
 #pic img{max-width:100%;height:auto;background:#fff;border-radius:4px}
 #code .cut{position:sticky;left:0;width:max-content;max-width:80vw;white-space:normal;padding:12px 16px;color:var(--mut);font-family:inherit}
 #banner{display:none;align-items:center;gap:10px;padding:6px 12px;background:var(--accbg);border-bottom:1px solid var(--line);font-size:12px}
@@ -2400,6 +2441,7 @@ function texHtml(tex,disp){
   return esc(disp?'$$'+tex+'$$':'$'+tex+'$');
 }
 // 옵시디언 문법 ![[그림|설명]], [[문서|이름]]을 보통 마크다운으로 바꾼다
+const QUIET_EXT=/\.(png|jpe?g|gif|webp|svg|bmp|xls[xmb]?)$/i;      // 저장돼도 화면을 옮기지 않는 파일(그림, 엑셀)
 const IMG_EXT=/\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 const obs=s=>s.replace(/(!?)\[\[([^\[\]\n]+?)\]\]/g,(m,bang,body)=>{
   const k=body.search(/\\?\|/),t=(k<0?body:body.slice(0,k)).trim(),label=k<0?'':body.slice(k).replace(/^\\?\|/,'').trim();
@@ -2581,12 +2623,12 @@ function needsMath(d,isMd){
   return isMd&&hasMath(d.text);
 }
 async function render(){
-  const d=doc,isImg=d.kind==='img',isMd=d.kind==='text'&&/\.(md|markdown)$/i.test(cur);
+  const d=doc,noView=d.kind==='x',isImg=d.kind==='img'||noView,isMd=d.kind==='text'&&/\.(md|markdown)$/i.test(cur);
   $('mdp').style.display=isMd?'':'none';$('mdp').classList.toggle('on',mdPrev);
   $('pic').style.display=isImg?'block':'none';
   if(isImg){
     mode='img';$('nb').style.display=$('code').style.display='none';copySrc='';
-    $('pic').innerHTML=`<img alt="${esc(cur)}" src="/api/img?path=${enc(cur)}&t=${d.mt}">`;
+    $('pic').innerHTML=noView?`<div class="nov"><b>${esc(cur.split('/').pop())}</b><p>화면에서는 볼 수 없는 파일입니다. 받아서 여세요. (${d.size<1e6?Math.max(1,Math.round(d.size/1e3))+'KB':(d.size/1e6).toFixed(1)+'MB'})</p><a class="big" href="/api/raw?path=${enc(cur)}" download>내려받기</a></div>`:`<img alt="${esc(cur)}" src="/api/img?path=${enc(cur)}&t=${d.mt}">`;
   }else if(d.kind==='nb'||(isMd&&mdPrev&&!srcOnce)){
     await Promise.all([mdLibs(),needsMath(d,isMd)?mathLib():0]);
     if(d!==doc)return;
@@ -2686,7 +2728,7 @@ async function onFiles(d){
   if(!started){started=true;const first=S.last||(S.files[0]&&S.files[0][0]);if(first)return load(first,{reveal:true});return renderNav()}
   if(d.init){if(cur&&!curV&&doc&&mt[cur]!==doc.mt)return refresh(cur,{keep:true});return renderNav()}
   if(!ch.length)return renderNav();
-  if(ch.every(c=>IMG_EXT.test(c[0])))d.last=null;                        // 그림만 바뀌었으면 화면을 옮기거나 알리지 않는다
+  if(ch.every(c=>QUIET_EXT.test(c[0])))d.last=null;                      // 그림이나 엑셀만 바뀌었으면 화면을 옮기거나 알리지 않는다
   if(follow&&d.last)return refresh(d.last,{keep:true,reveal:true});
   if(d.last&&(d.last!==cur||curV))showPill(d.last,(priv?'바뀐 파일: ':'강사가 수정 중: ')+d.last+'  →');
   if(cur&&!curV&&ch.some(c=>c[0]===cur))return refresh(cur,{keep:true});

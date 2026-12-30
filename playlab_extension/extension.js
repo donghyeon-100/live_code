@@ -14,7 +14,7 @@ const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const updater = require("./update.js");
 
-const MAX = 20_000_000;      // 받는 응답 하나의 최대 크기
+const MAX = 110_000_000;     // 받는 응답 하나의 최대 크기(서버의 엑셀 제한 100MB보다 조금 크게)
 const BACKUP = ".live_code_backup";
 const WIN = process.platform === "win32";
 let quit = () => {};         // 확장이 내려갈 때 내가 띄운 서버를 끈다
@@ -99,14 +99,17 @@ function activate(context) {
       if (name === "info") return reply(res, 200, { rev, on: !!base });
       if (name === "local") {
         const rel = u.searchParams.get("path") || "";
-        return reply(res, 200, { local: compare(rel, await get("/api/raw?path=" + q(rel), 15000)) });
+        return reply(res, 200, { local: await compare(rel) });
       }
       if (name.startsWith("host/")) return reply(res, 200, await barDo(name.slice(5), req));   // 막대 창과 단축키
       if (req.method !== "POST") return reply(res, 405, { message: "POST만 됩니다" });
       const m = await readBody(req);
       if (name === "save") {
         const r = await save(String(m.path || ""));
-        if (m.show) await vscode.window.showTextDocument(vscode.Uri.file(r.p));
+        if (m.show) {
+          const uri = vscode.Uri.file(r.p);
+          try { await vscode.window.showTextDocument(uri); } catch (e) { await vscode.commands.executeCommand("vscode.open", uri); }   // 엑셀·그림은 글로 열 수 없다
+        }
         return reply(res, 200, { was: r.was, backup: r.backup || "" });
       }
       if (name === "saveAll") return reply(res, 200, await saveAll());
@@ -214,20 +217,27 @@ function activate(context) {
   const stamp = () => { const d = new Date(), z = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`; };
 
   // 내 폴더의 파일이 강사 것과 같은지: same / diff / none(내 폴더에 없음) / nofolder
-  function compare(rel, data) {
-    let t;
+  async function compare(rel) {
+    let t, old;
     try { t = target(rel); } catch (e) { return folderPath() ? "none" : "nofolder"; }
-    try { return fs.readFileSync(t.p).equals(data) ? "same" : "diff"; } catch (e) { return "none"; }
+    try { old = fs.readFileSync(t.p); } catch (e) { return "none"; }
+    return (await sameAs(rel, old)) ? "same" : "diff";
+  }
+  // 강사 것과 같은지는 sha256으로 본다. 탭이 몇 초마다 묻기 때문에 큰 파일을 매번 통째로 받으면 강의실 네트워크가 막힌다
+  async function sameAs(rel, old) {
+    const r = await call("/api/sum?path=" + q(rel), { timeout: 15000 });
+    if (r.status === 200) return JSON.parse(r.body.toString("utf8")).sha256 === crypto.createHash("sha256").update(old).digest("hex");
+    return old.equals(await get("/api/raw?path=" + q(rel), 15000));      // 1.11.0까지의 서버에는 /api/sum이 없다
   }
   // 내용이 다른 파일이 이미 있으면 .live_code_backup에 옮겨 두고 덮어쓴다
   async function save(rel, when) {
     if (isMine()) throw new Error("내가 공유하는 폴더입니다. 받을 필요가 없습니다");
     const { root, p } = target(rel);
-    const data = await get("/api/raw?path=" + q(rel), 15000);
+    const old = fs.existsSync(p) ? fs.readFileSync(p) : null;
+    if (old && (await sameAs(rel, old))) return { p, was: "same" };
+    const data = await get("/api/raw?path=" + q(rel), 30000);
     let backup = null, was = "none";
-    if (fs.existsSync(p)) {
-      const old = fs.readFileSync(p);
-      if (old.equals(data)) return { p, was: "same" };
+    if (old) {
       was = "diff";
       backup = path.join(root, BACKUP, when || stamp(), ...rel.split("/"));
       fs.mkdirSync(path.dirname(backup), { recursive: true });

@@ -114,6 +114,18 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     fs.writeFileSync(path.join(ws, "note.md"), "내 메모\n");
     const all = (await lc("saveAll", {})).j;
     ok(all.n.none === 1 && all.n.diff === 1 && all.n.same === 1 && all.n.fail === 0 && fs.existsSync(path.join(ws, all.backup, "note.md")) && fs.existsSync(path.join(ws, "nb.ipynb")), "전체 받기: 새로 1, 덮어씀 1, 그대로 1");
+    // 엑셀: 20MB가 넘어도 받고, 같은지는 내용을 다시 받지 않고 안다. 글로 못 여는 파일은 다른 방법으로 연다
+    const big = require("node:crypto").randomBytes(21_000_000); fs.writeFileSync(path.join(share, "big.xlsx"), big);
+    await until(async () => (await tab("/api/sum?path=big.xlsx")).status === 200, "엑셀");
+    const show0 = vscode.window.showTextDocument, exec0 = vscode.commands.executeCommand; let viaCmd = "";
+    vscode.window.showTextDocument = async () => { throw new Error("binary"); };
+    vscode.commands.executeCommand = async (c, u) => { if (c === "vscode.open") viaCmd = u.fsPath; };
+    const xs = await lc("save", { path: "big.xlsx", show: true });
+    vscode.window.showTextDocument = show0; vscode.commands.executeCommand = exec0;
+    ok(xs.status === 200 && xs.j.was === "none" && fs.readFileSync(path.join(ws, "big.xlsx")).equals(big) && viaCmd === path.join(ws, "big.xlsx"), "엑셀: 20MB가 넘어도 받고 열기까지 됨");
+    ok((await lc("local?path=big.xlsx")).j.local === "same" && (await lc("save", { path: "big.xlsx" })).j.was === "same", "엑셀: 내 폴더의 것과 같은지 앎");
+    fs.appendFileSync(path.join(ws, "big.xlsx"), "x"); ok((await lc("local?path=big.xlsx")).j.local === "diff", "엑셀: 달라지면 다르다고 앎");
+    fs.rmSync(path.join(share, "big.xlsx")); fs.rmSync(path.join(ws, "big.xlsx"));
     { // 폴더 받기: 고른 폴더의 파일만, 없는 폴더는 거절
       const st = (await (await fetch(`http://127.0.0.1:${port}/api/state`)).json()).files.map((f) => f[0]), inDir = st.filter((f) => f.includes("/"));
       const d = inDir.length ? inDir[0].slice(0, inDir[0].lastIndexOf("/")) : null;

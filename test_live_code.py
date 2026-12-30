@@ -354,6 +354,31 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.get("/api/img?path=pic.png")[0], 423)
         self.get("/api/pause", admin=True, body={"on": False})
 
+    def test_excel_for_students(self):
+        listed = lambda: {f[0]: f[1] for f in self.get("/api/state")[1]["files"]}
+        last = self.get("/api/state")[1]["last"]
+        data = b"PK\x03\x04" + os.urandom(2_000_000)                         # 엑셀은 글이 아니고 300KB를 쉽게 넘는다
+        (self.root / "~$sales.xlsx").write_bytes(b"lock")                    # 엑셀이 파일을 여는 동안 만드는 임시 파일
+        (self.root / "sales.xlsx").write_bytes(data)
+        (self.root / "old.xls").write_bytes(b"\xd0\xcf\x11\xe0" + b"\0" * 100)
+        self.wait(lambda: {"sales.xlsx", "old.xls"} <= listed().keys(), "엑셀이 목록에 없습니다")
+        self.assertNotIn("~$sales.xlsx", listed())
+        self.assertEqual(self.get("/api/state")[1]["last"], last)            # 엑셀 때문에 학생 화면이 옮겨 가지 않는다
+        d = self.get("/api/doc?path=sales.xlsx")[1]
+        self.assertEqual((d["kind"], d["size"]), ("x", len(data)))
+        self.assertEqual(self.get("/api/raw?path=sales.xlsx")[1], data)
+        self.assertEqual(self.get("/api/sum?path=sales.xlsx")[1]["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(self.get("/api/raw?path=~$sales.xlsx")[0], 404)
+        self.assertEqual(self.get("/api/sum?path=../x.xlsx")[0], 404)
+        was, new = listed()["sales.xlsx"], data + b"1"                       # 다시 저장하면 새 내용을 준다
+        (self.root / "sales.xlsx").write_bytes(new)
+        self.wait(lambda: listed()["sales.xlsx"] != was, "바뀐 엑셀이 알려지지 않았습니다")
+        self.assertEqual(self.get("/api/doc?path=sales.xlsx")[1]["size"], len(new))
+        self.assertEqual(self.get("/api/raw?path=sales.xlsx")[1], new)
+        self.get("/api/pause", admin=True, body={"on": True})
+        self.assertEqual([self.get(f"/api/{r}?path=sales.xlsx")[0] for r in ("raw", "sum")], [423, 423])
+        self.get("/api/pause", admin=True, body={"on": False})
+
     def write(self, text, name="src/app.py"):
         time.sleep(0.05)
         (self.root / name).write_text(text, encoding="utf-8")
