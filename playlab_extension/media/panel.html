@@ -41,6 +41,8 @@ label.chk{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;
 #mpoll input[type=text]{flex:none;width:44px}
 #pres{border:1px solid var(--line);border-radius:6px;padding:8px;margin-top:10px;font-size:12px}
 #pres b{word-break:break-word}
+#pres .q,#pres .a{white-space:pre-wrap;word-break:break-word}
+#pres .a{border-top:1px solid var(--line);margin-top:6px;padding-top:6px}
 .po{margin-top:6px}.po>div:first-child{display:flex;gap:8px}.po span{flex:1;min-width:0;word-break:break-word}
 .po .bar{height:4px;border-radius:2px;background:var(--line);margin-top:2px;overflow:hidden}.po .bar i{display:block;height:100%;background:var(--acc)}
 #how{font-size:12px;color:var(--mut)}
@@ -75,9 +77,9 @@ label.chk{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;
     <h2>팝업 메시지</h2>
     <textarea id="mtext" placeholder="링크, 코드, 마크다운, 글" spellcheck="false"></textarea>
     <div id="mpoll"><textarea id="mopts" placeholder="항목을 한 줄에 하나씩" spellcheck="false"></textarea>
-      <div class="r" style="margin-top:6px"><label class="chk" style="margin:0"><input type="checkbox" id="mmulti">중복 선택 허용</label></div>
+      <div class="r" id="mmultiL" style="margin-top:6px"><label class="chk" style="margin:0"><input type="checkbox" id="mmulti">중복 선택 허용</label></div>
       <div class="r"><span class="mut">제한 시간</span><input type="text" id="mmin" inputmode="numeric" maxlength="4"><span>분</span><input type="text" id="msec" inputmode="numeric" maxlength="2"><span>초</span><span class="mut">비우면 없음</span></div></div>
-    <div class="r" style="margin-top:6px"><select id="mkind" title="종류" style="flex:none;width:96px"><option value="">자동</option><option value="link">링크</option><option value="code">코드</option><option value="md">마크다운</option><option value="text">글</option><option value="poll">투표</option></select><button id="mfile" title="편집기에 열린 파일의 내용을 넣습니다">열린 파일 넣기</button><span style="flex:1"></span><button id="msend" class="pri">보내기</button></div>
+    <div class="r" style="margin-top:6px"><select id="mkind" title="종류" style="flex:none;width:96px"><option value="">자동</option><option value="link">링크</option><option value="code">코드</option><option value="md">마크다운</option><option value="text">글</option><option value="poll">투표</option><option value="quiz">객관식</option><option value="short">주관식</option></select><button id="mfile" title="편집기에 열린 파일의 내용을 넣습니다">열린 파일 넣기</button><span style="flex:1"></span><button id="msend" class="pri">보내기</button></div>
     <div id="pres"></div>
   </div>
 </div>
@@ -112,7 +114,7 @@ addEventListener('message',ev=>{
   else if(m.t==='upd')$('updt').textContent=m.text||'';
   else if(m.t==='hostWait'){$('hstart').disabled=true;$('hstart').textContent='시작하는 중…';$('hinfo').textContent=m.port+'번 포트로 여는 중…'}
   else if(m.t==='done'){note(m.message,'ok');if(m.for==='hostMsg'){$('mtext').value=$('mkind').value=$('mopts').value=$('mmin').value=$('msec').value='';$('mmulti').checked=false;pHide=0;kindUi()}}
-  else if(m.t==='hostFile'){$('mtext').value=m.text;$('mkind').value='code';kindUi();note(m.name+' 내용을 넣었습니다. "보내기"를 누르세요','ok')}
+  else if(m.t==='hostFile'){$('mtext').value=m.text;if(!isPoll($('mkind').value))$('mkind').value='code';kindUi();note(m.name+' 내용을 넣었습니다. "보내기"를 누르세요','ok')}
   else if(m.t==='error'){$('go').disabled=false;$('go').textContent='연결';note(m.message,'err');if(/^host/.test(m.for))send({t:'host'})}
 });
 function paint(m){
@@ -176,30 +178,35 @@ $('hbar').onchange=()=>send({t:'hostBar',on:$('hbar').checked});
 function guessKind(t){t=t.trim();if(/^https?:\/\/\S+$/i.test(t))return 'link';
   if(/^#{1,6}\s|^```|^\s*[-*+]\s|^>\s|\[[^\]\n]+\]\([^)\n]+\)|^\|.*\|\s*$/m.test(t))return 'md';
   return /\n|[{}();=]|^\s{2,}\S/.test(t)?'code':'text'}
-// 투표: 결과는 바로 아래에 보인다
+// 투표와 문제(객관식·주관식): 결과는 바로 아래에 보인다. 문제의 마크다운은 학생 화면과 강사 화면 탭에서 그려진다
 let pHide=0,pWho=false;
-function kindUi(){const p=$('mkind').value==='poll';$('mpoll').style.display=p?'block':'none';$('mfile').style.display=p?'none':'';$('mtext').placeholder=p?'투표 질문':'링크, 코드, 마크다운, 글'}
+const isPoll=k=>['poll','quiz','short'].includes(k);
+function kindUi(){const k=$('mkind').value,p=isPoll(k);$('mpoll').style.display=p?'block':'none';$('mfile').style.display=k==='poll'?'none':'';
+  $('mopts').style.display=$('mmultiL').style.display=k==='short'?'none':'';$('mtext').placeholder=p?k==='poll'?'투표 질문':'문제 (마크다운)':'링크, 코드, 마크다운, 글'}
 $('mkind').onchange=kindUi;
 function paintPoll(p){
-  const el=$('pres');if(!p||p.id===pHide||!p.counts){el.style.display='none';return}
+  const el=$('pres');if(!p||p.id===pHide||!(p.counts||p.answers)){el.style.display='none';return}
   const s=Math.ceil((p.left||0)/1000),left=p.open&&p.left!=null?` · 남은 시간 ${s>=60?Math.floor(s/60)+'분 ':''}${s%60}초`:'';
   el.style.display='block';
-  el.innerHTML=`<b>${esc(p.text)}</b><div class="mut">${p.open?'진행 중':'끝남'} · ${p.voters}명 참여${left}</div>`+
+  const ask=p.kind!=='poll',h=(ask?`<div class="q">${esc(p.text)}</div>`:`<b>${esc(p.text)}</b>`)+`<div class="mut">${p.open?'진행 중':'끝남'} · ${p.voters}명 ${ask?'제출':'참여'}${left}</div>`+
+    (p.answers||[]).map(a=>`<div class="a">${esc(a.text)}${pWho?`<div class="mut">${esc(a.name)}</div>`:''}</div>`).join('')+
     p.opts.map((o,i)=>{const n=p.counts[i],r=p.voters?Math.round(n*100/p.voters):0;
       return `<div class="po"><div><span>${esc(o)}</span>${n}명 · ${r}%</div><div class="bar"><i style="width:${r}%"></i></div>${pWho&&n?`<div class="mut">${esc(p.who[i].join(', '))}</div>`:''}</div>`}).join('')+
-    (pWho&&(p.rest||[]).length?`<div class="mut" style="margin-top:6px">아직 투표하지 않음: ${esc(p.rest.join(', '))}</div>`:'')+
-    `<div class="r" style="margin-top:8px"><button data-p="who">${pWho?'이름 숨기기':'누가 골랐는지'}</button>${p.open?'<button data-p="end">투표 끝내기</button>':'<button data-p="hide">닫기</button>'}</div>`;
+    (pWho&&(p.rest||[]).length?`<div class="mut" style="margin-top:6px">아직 ${ask?'제출':'투표'}하지 않음: ${esc(p.rest.join(', '))}</div>`:'')+
+    `<div class="r" style="margin-top:8px"><button data-p="who">${pWho?'이름 숨기기':ask?'제출자 보기':'누가 골랐는지'}</button>${p.open?`<button data-p="end">${ask?'문제':'투표'} 끝내기</button>`:'<button data-p="hide">닫기</button>'}</div>`;
+  if(el._h!==h){el._h=h;el.innerHTML=h}            // 3초마다 오지만 달라진 것이 없으면 그대로 둔다(드래그가 풀리지 않게)
 }
 $('pres').onclick=e=>{const b=e.target.closest('[data-p]'),p=H&&H.poll;if(!b||!p)return;
   if(b.dataset.p==='end')return send({t:'hostPollEnd',id:p.id});
   if(b.dataset.p==='who')pWho=!pWho;else pHide=p.id;
   paintPoll(p)};
 $('msend').onclick=()=>{const text=$('mtext').value;if(!text.trim()){note('보낼 내용을 적어 주세요','err');return}note('');
-  if($('mkind').value==='poll'){
-    const opts=$('mopts').value.split('\n').filter(x=>x.trim()),a=$('mmin').value.trim(),b=$('msec').value.trim();
-    if(opts.length<2){note('항목을 두 개 이상 적어 주세요','err');return}
+  const k=$('mkind').value;
+  if(isPoll(k)){
+    const opts=k==='short'?[]:$('mopts').value.split('\n').filter(x=>x.trim()),a=$('mmin').value.trim(),b=$('msec').value.trim();
+    if(k!=='short'&&opts.length<2){note('항목을 두 개 이상 적어 주세요','err');return}
     if(!/^\d*$/.test(a+b)){note('제한 시간은 숫자로 적어 주세요','err');return}
-    send({t:'hostMsg',kind:'poll',text,opts,multi:$('mmulti').checked,secs:(+a)*60+(+b)});return}
+    send({t:'hostMsg',kind:k,text,opts,multi:$('mmulti').checked,secs:(+a)*60+(+b)});return}
   send({t:'hostMsg',kind:$('mkind').value||guessKind(text),text})};
 $('mfile').onclick=()=>send({t:'hostFile'});
 $('hcopy').onclick=()=>{if(!H||!H.join)return;send({t:'copy',text:H.join});note('학생 주소를 복사했습니다: '+H.join,'ok')};

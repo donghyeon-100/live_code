@@ -529,6 +529,47 @@ class ServerTest(unittest.TestCase):
         self.get("/api/msg", admin=True, body={"del": pid})
         self.assertFalse(vote("p2", [0], pid))
 
+    def test_59b_questions(self):
+        send = lambda **k: self.get("/api/msg", admin=True, body=dict({"text": "## 문제\n`x`는?"}, **k))[1]
+        last = lambda c="", admin=False: self.get("/api/msgs?c=" + c, admin=admin)[1]["msgs"][-1]
+        answer = lambda c, pid, **k: self.get("/api/vote", body=dict(k, c=c, id=pid))[1]["ok"]
+        secret = {"counts", "who", "rest", "answers"}
+        self.assertEqual(self.get("/api/msg", body={"kind": "short", "text": "q"})[0], 403)    # 학생은 문제를 못 낸다
+        self.assertFalse(send(kind="quiz", opts=["가"])["ok"])
+        # 객관식: 끝나기 전에도 뒤에도 학생에게는 제출한 인원수와 자기 답만 준다
+        self.assertTrue(send(kind="quiz", opts=["가", "나"])["ok"])
+        pid = last()["id"]
+        self.assertFalse(answer("q1", pid, pick=[0, 1]) or answer("q1", pid, text="가"))
+        self.assertTrue(answer("q1", pid, pick=[0]) and answer("q1", pid, pick=[1]) and answer("q2", pid, pick=[1]))
+        for end in (False, True):
+            if end:
+                self.get("/api/msg", admin=True, body={"end": pid})
+            m = last("q1")
+            self.assertEqual((m["text"], m["open"], m["voters"], m["mine"]), ("## 문제\n`x`는?", not end, 2, [1]))
+            self.assertFalse(secret & m.keys())
+            self.assertEqual((last(admin=True)["counts"], len(last(admin=True)["who"][1])), ([0, 2], 2))
+        self.assertFalse(answer("q1", pid, pick=[0]))
+        # 주관식: 고친 답이 앞의 답을 바꾸고, 모인 답은 강사만 본다. 인원수는 실시간으로 모두에게 간다
+        self.assertTrue(send(kind="short")["ok"])
+        pid = last()["id"]
+        for bad in ({"text": " \n"}, {"text": 3}, {"pick": [0]}, {"text": "a" * 2001}):
+            self.assertFalse(answer("q1", pid, **bad), bad)
+        s = self.events("q2")
+        self.assertTrue(answer("q1", pid, text="처음 답"))
+        self.assertTrue(answer("q1", pid, text="\r\n    고친 답\r\n둘째 줄\n"))
+        while (self.until(s, "subs")["subs"].get(str(pid))) != 1:
+            pass
+        self.assertTrue(answer("q2", pid, text="가" * 2000))
+        for end in (False, True):
+            if end:
+                self.get("/api/msg", admin=True, body={"end": pid})
+            m = last("q1")
+            self.assertEqual((m["open"], m["voters"], m["mine"]), (not end, 2, "    고친 답\n둘째 줄"))
+            self.assertFalse(secret & m.keys())
+            self.assertIsNone(last("q3")["mine"])
+            self.assertEqual([a["text"] for a in last(admin=True)["answers"]], ["    고친 답\n둘째 줄", "가" * 2000])
+        self.assertFalse(answer("q1", pid, text="늦은 답"))
+
     def test_56_env_files_only_when_the_teacher_turns_it_on(self):
         names = lambda: [f[0] for f in self.get("/api/state")[1]["files"]]
         self.assertEqual(self.get("/api/env", body={"on": True})[0], 403)                 # 학생은 켤 수 없다
@@ -849,6 +890,10 @@ class BarPlacementTest(unittest.TestCase):
         self.assertEqual(make("질문", " 가 \n\n나\n가", "1", "30", True),
                          ({"kind": "poll", "text": "질문", "opts": ["가", "나"], "multi": True, "secs": 90}, None))
         self.assertEqual(make("q", "a\nb", "", " ", False)[0]["secs"], 0)
+        self.assertEqual(make("# 문제", "a\nb", "", "", False, "quiz")[0]["kind"], "quiz")
+        self.assertIsNone(make("# 문제", "a", "", "", False, "quiz")[0])
+        self.assertEqual(make("# 문제", "남은 글", "", "", True, "short"),
+                         ({"kind": "short", "text": "# 문제", "opts": [], "multi": False, "secs": 0}, None))
         for bad in ((" ", "a\nb", "", ""), ("q", "a\na", "", ""), ("q", "a\nb", "x", ""), ("q", "a\nb", "", "3"), ("q", "a\nb", "-1", "")):
             body, why = make(*bad, False)
             self.assertIsNone(body, bad)

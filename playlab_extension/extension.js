@@ -357,7 +357,7 @@ function activate(context) {
   async function barDo(op, req) {
     if (!instructor) throw new Error("강사용 확장에서만 됩니다");
     const on = !!host && (await mine());
-    if (op === "poll") return { poll: on ? await lastPoll() : null };      // 가장 최근 투표와 결과
+    if (op === "poll") return { poll: on ? await lastPoll() : null };      // 가장 최근 투표·문제와 결과
     if (op === "state") {
       if (!on) return { on: false };
       const [s, st] = await Promise.all([hostGet("/api/status"), hostGet("/api/state")]);
@@ -434,14 +434,15 @@ function activate(context) {
     if (!r.point) throw new Error("학생에게 공유되지 않는 파일입니다: " + rel);
     return `여기 보세요: ${rel} ${n}${unit}`;
   }
+  const ASKS = ["poll", "quiz", "short"];                 // 답을 받는 메시지: 투표, 객관식, 주관식
   async function sendMsg(m) {
     const r = await hostPost("/api/msg", { kind: String(m.kind || "text"), text: String(m.text || ""), lang: String(m.lang || ""),
-      ...(m.kind === "poll" ? { opts: m.opts, multi: !!m.multi, secs: m.secs || 0 } : {}) });
+      ...(ASKS.includes(m.kind) ? { opts: m.opts, multi: !!m.multi, secs: m.secs || 0 } : {}) });
     if (!r.ok) throw new Error(r.msg || "보내지 못했습니다");
-    return m.kind === "poll" ? "투표를 보냈습니다" : "팝업 메시지를 보냈습니다";
+    return m.kind === "poll" ? "투표를 보냈습니다" : ASKS.includes(m.kind) ? "문제를 냈습니다" : "팝업 메시지를 보냈습니다";
   }
-  async function lastPoll() { return ((await hostGet("/api/msgs")).msgs || []).filter((x) => x.kind === "poll").pop() || null; }
-  async function endPoll(id) { await hostPost("/api/msg", { end: id }); return "투표를 끝냈습니다"; }
+  async function lastPoll() { return ((await hostGet("/api/msgs")).msgs || []).filter((x) => ASKS.includes(x.kind)).pop() || null; }
+  async function endPoll(id) { await hostPost("/api/msg", { end: id }); return "끝냈습니다"; }
   // 옆 막대는 3초마다 묻는다. 진행 중인 투표가 없고 새 메시지도 없으면 메시지 전체를 다시 받지 않는다
   let pollSeen = { key: "", poll: null };
   async function pollNow(mseq) {
