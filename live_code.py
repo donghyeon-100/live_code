@@ -82,8 +82,12 @@ LIB_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/css; 
 
 # 버전과 업데이트 내역. 새 버전을 낼 때 VERSION을 올리고 RELEASES 맨 위에 한 덩어리를 더한다.
 # 화면의 "업데이트 내역"과 GitHub 릴리즈 글(--release-notes)이 모두 이 목록에서 나온다
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 RELEASES = [
+    {"v": "1.11.0", "date": "2026-12-30", "title": "학생 명단 추가·수정", "items": [
+        "학생 명단에서 이름을 한 명씩 추가, 수정, 삭제할 수 있습니다. 강사 화면 왼쪽 아래의 접속 인원을 누르면 나옵니다",
+        "이름을 고쳐도 접속 중인 학생은 끊기지 않고, 낸 투표와 답도 그대로 남습니다",
+    ]},
     {"v": "1.10.0", "date": "2026-12-30", "title": "즉석 객관식·주관식 문제", "items": [
         "문제: 팝업 메시지에서 객관식이나 주관식 문제를 냅니다. 문제는 마크다운으로 적고, 학생 화면에는 코드·표·수식이 그려져 보입니다",
         "학생은 문제가 끝나기 전까지 답을 고쳐서 다시 낼 수 있습니다",
@@ -1295,6 +1299,53 @@ def set_roster(names):
     return None
 
 
+def edit_roster(body):
+    """명단에서 한 사람씩 고친다. {"add": 이름들} | {"rename": [전, 뒤]} | {"del": 이름}. (알릴 말, 오류) 중 하나만 채워 돌려준다."""
+    with cond:
+        if "add" in body:
+            new = clean_roster(re.split(r"[\n,]", body["add"]) if isinstance(body["add"], str) else None)
+            if not new:
+                return None, "추가할 이름을 적어 주세요."
+            fresh = [n for n in new if n not in ROSTER]
+            if not fresh:
+                return None, "이미 명단에 있는 이름입니다."
+            if len(ROSTER) + len(fresh) > 200:
+                return None, "명단은 200명까지 넣을 수 있습니다."
+            err = set_roster([*ROSTER, *fresh])
+            return (None, err) if err else (f"{', '.join(fresh)} 추가했습니다" if len(fresh) < 4 else f"{len(fresh)}명을 추가했습니다", None)
+        if "del" in body:
+            if body["del"] not in ROSTER:
+                return None, "명단에 없는 이름입니다."
+            err = set_roster([n for n in ROSTER if n != body["del"]])
+            return (None, err) if err else (f"{body['del']} 삭제했습니다", None)
+        pair = body.get("rename")
+        if not isinstance(pair, list) or len(pair) != 2 or pair[0] not in ROSTER:
+            return None, "명단에 없는 이름입니다."
+        old, new = pair[0], clean_roster([pair[1]])
+        if not new:
+            return None, "새 이름을 적어 주세요."
+        new = new[0]
+        if new == old:
+            return "그대로입니다", None
+        if new in ROSTER:
+            return None, "이미 명단에 있는 이름입니다."
+        # 접속 중인 학생이 끊기지 않고, 낸 표와 답도 그 사람 것으로 남도록 이름표를 함께 바꾼다
+        cid = claims.get(old)
+        if cid:
+            claims[new] = cid
+        err = set_roster([new if n == old else n for n in ROSTER])
+        if err:
+            claims.pop(new, None)
+            return None, err
+        for mid, got in votes.items():
+            votes[mid] = {new if k == old else k: dict(v, name=new) if k == old else v for k, v in got.items()}
+        for c in [c for c, n in kicked.items() if n == old]:
+            kicked[c] = new
+        state["pseq"] += 1
+        bump()
+        return f"{old} → {new} 고쳤습니다", None
+
+
 def viewer_list():
     with cond:
         return sorted(({"name": v["name"], "ip": v["ip"], "since": int(v["since"] * 1000)} for v in viewers.values()),
@@ -1486,8 +1537,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.is_admin() or not isinstance(body, dict):
             return self.send(403, "forbidden")
         if route == "/api/roster" and not PRIVATE:
-            err = set_roster(body.get("names"))
-            return self.send_json({"ok": not err, "msg": err or "", "names": ROSTER})
+            done, err = ("저장했습니다", set_roster(body["names"])) if "names" in body else edit_roster(body)
+            with cond:
+                return self.send_json({"ok": not err, "msg": err or done, "names": ROSTER, "on": [n for n, c in claims.items() if online(c)]})
         if route == "/api/pause":
             with cond:
                 state["paused"] = bool(body.get("on"))
@@ -1722,6 +1774,8 @@ class Handler(BaseHTTPRequestHandler):
                                    env=SHARE_ENV)
                         # 문제에 답한 인원수. 학생 화면이 숫자만 바꾸면 되도록 메시지 전체를 다시 받게 하지 않는다
                         msg["subs"] = {m["id"]: len(votes[m["id"]]) for m in msgs if m["kind"] in ASK_KINDS and m["id"] in votes}
+                        if ROSTER and not teacher:
+                            msg["you"] = name_of(cid)            # 강사가 이름을 고치면 학생 화면의 이름도 따라 바뀐다
                         if teacher:
                             msg["pseq"] = state["pseq"]
                 if away:
@@ -2042,6 +2096,14 @@ button.big.on{background:var(--acc);color:#fff}
 #glist button.busy{color:var(--mut)}
 #glist small{font-size:10px;color:var(--ok)}
 #gmodal{z-index:50}
+.rrow{display:flex;gap:8px;align-items:center;padding:4px 0}
+.rrow>span{flex:1;min-width:0;word-break:break-word}
+.rrow small{color:var(--ok);font-size:11px;margin-left:8px}
+.card .rrow input{flex:1;min-width:0;height:32px;margin:0;text-align:left;font-size:14px;padding:0 10px}
+.rrow button{height:30px;flex-shrink:0}
+#rlist{max-height:46vh;overflow:auto;margin-top:6px}
+#rlist .rrow{border-top:1px solid var(--line)}
+#rlist button.sure{color:var(--bad);border-color:var(--bad)}
 #rnames{width:100%;min-height:260px;resize:vertical;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:10px;font:inherit;font-size:14px;line-height:1.6;outline:none}
 .mi .mprev{max-width:340px;overflow:hidden;text-overflow:ellipsis}
 .mi b.new{color:var(--bad);font-size:10px}
@@ -2103,10 +2165,11 @@ button.big.on{background:var(--acc);color:#fff}
 <div class="crow"><input id="clang" placeholder="코드 언어 (예: python) · 비우면 자동" autocomplete="off" spellcheck="false" aria-label="코드 언어"><span id="cerr"></span></div>
 <div class="mbtns"><button id="ccancel">취소</button><button id="csend" class="big on">보내기 (Ctrl+Enter)</button></div></div></div>
 <div class="modal" id="rmodal"><div class="card wide" role="dialog" aria-label="업데이트 내역"><div class="mhead"><h2>업데이트 내역</h2><span id="rsub"></span><button class="icon" id="rx" title="닫기" aria-label="닫기">✕</button></div><div id="rbody"></div></div></div>
-<div class="modal" id="lmodal"><div class="card wide" style="max-width:min(94vw,460px)" role="dialog" aria-label="학생 명단"><div class="mhead"><h2>학생 명단</h2><span>한 줄에 한 명</span></div>
-<textarea id="rnames" spellcheck="false" aria-label="학생 명단"></textarea>
-<p style="margin:0">명단이 있으면 학생은 접속할 때 자기 이름을 고릅니다. 비우면 실명제를 끕니다. 명단은 이 PC에만 저장됩니다.</p>
-<div class="crow"><span id="lerr" style="color:var(--bad);flex:1"></span></div><div class="mbtns"><button id="lcancel">취소</button><button id="lsave" class="big on">저장</button></div></div></div>
+<div class="modal" id="lmodal"><div class="card wide" style="max-width:min(94vw,460px)" role="dialog" aria-label="학생 명단"><div class="mhead"><h2>학생 명단</h2><span id="rcount"></span><button class="icon" id="rclose" title="닫기" aria-label="닫기">✕</button></div>
+<div id="rone"><div class="rrow"><input id="radd" placeholder="추가할 이름 (여러 명은 쉼표로)" autocomplete="off" spellcheck="false" aria-label="추가할 이름"><button id="raddb" class="on">추가</button></div><div id="rlist"></div></div>
+<textarea id="rnames" spellcheck="false" aria-label="학생 명단. 한 줄에 한 명"></textarea>
+<p style="margin:0" id="rhint">명단이 있으면 학생은 자기 이름을 고릅니다. 첫 이름을 넣으면 접속 중인 학생도 골라야 하고, 모두 비우면 실명제가 꺼집니다. 명단은 이 PC에만 저장됩니다.</p>
+<div class="crow"><span id="lerr" style="color:var(--bad);flex:1"></span></div><div class="mbtns"><button id="rbulk"></button><button id="lsave" class="big on">저장</button></div></div></div>
 <div class="modal" id="gmodal"><div class="card" role="dialog" aria-labelledby="gh"><h2 id="gh"></h2><p id="gsub"></p><div id="glist"></div><div class="btns" id="gbtn"></div></div></div>
 <div class="modal" id="nmodal"><div class="card"><h2>이름을 알려 주세요</h2><p>강사 화면의 접속 목록에 표시됩니다</p><input id="nin" maxlength="30" autocomplete="name" aria-label="이름"><div class="btns"><button id="nok" class="on">확인</button><button id="nskip">건너뛰기</button></div></div></div>
 <script>
@@ -2665,6 +2728,7 @@ async function onEvent(d){
   let pt=false;
   if(d.viewers!=null)S.viewers=d.viewers;
   if('paused' in d)S.paused=d.paused;
+  if(d.you&&d.you!==myName){myName=d.you;store.set('name',myName)}
   if('env' in d)S.env=d.env;
   if('point' in d){pt=(d.point&&d.point.id)!==(S.point&&S.point.id);S.point=d.point}
   renderConn();
@@ -2722,16 +2786,33 @@ function away(d){
   closePop();closeMsg();$('dot').classList.add('off');$('conn').textContent='연결 종료됨';
   gate('연결이 종료되었습니다',`다른 곳에서 '${d.kicked}' 이름으로 접속했습니다.`,'',[['이름 선택',()=>pickName()],['다시 연결',()=>joinAs(d.kicked),1]]);
 }
+// 학생 명단: 한 명씩 추가·수정·삭제하면 바로 저장된다. "한꺼번에 고치기"는 글로 통째로 고친다
+let rOn=[],rEdit=null,rSure=null;
 async function rosterModal(){
-  if(!await getRoster())return;
-  $('rnames').value=roster.join('\n');$('lerr').textContent='';$('lmodal').style.display='flex';$('rnames').focus();
+  const d=await getRoster();if(!d)return;
+  rOn=d.on;rEdit=rSure=null;$('lerr').textContent='';$('radd').value='';rosterBulk(false);$('lmodal').style.display='flex';$('radd').focus();
 }
-async function saveRoster(){
-  let r=null;
-  try{r=await (await fetch('/api/roster',{method:'POST',headers:{...ah(),'Content-Type':'application/json'},body:JSON.stringify({names:$('rnames').value.split(/[\n,]/)})})).json()}catch(e){}
-  if(!r||!r.ok){$('lerr').textContent=r?r.msg:'저장하지 못했습니다';return}
-  roster=r.names;$('lmodal').style.display='none';
+function rosterBulk(v){
+  $('rone').style.display=v?'none':'';$('rnames').style.display=$('lsave').style.display=v?'':'none';
+  $('rbulk').textContent=v?'돌아가기':'한꺼번에 고치기';$('lmodal')._bulk=v;$('lerr').textContent='';
+  if(v){$('rnames').value=roster.join('\n');$('rnames').focus()}
+  paintRoster();
 }
+function paintRoster(){
+  $('rcount').textContent=$('lmodal')._bulk?'한 줄에 한 명':roster.length?roster.length+'명 · 실명제 켬':'실명제 끔';
+  $('rlist').innerHTML=roster.map((n,i)=>`<div class="rrow" data-i="${i}">`+(rEdit===n?
+    `<input id="redit" value="${esc(n)}" maxlength="30" autocomplete="off" spellcheck="false" aria-label="새 이름"><button data-r="save" class="on">저장</button><button data-r="no">취소</button>`:
+    `<span>${esc(n)}${rOn.includes(n)?'<small>접속 중</small>':''}</span><button data-r="edit">수정</button><button data-r="del"${rSure===n?' class="sure"':''}>${rSure===n?'정말 삭제':'삭제'}</button>`)+'</div>').join('');
+  const e=$('redit');if(e){e.focus();e.select()}
+}
+async function rosterDo(body){
+  let r=null;try{r=await (await fetch('/api/roster',{method:'POST',headers:{...ah(),'Content-Type':'application/json'},body:JSON.stringify(body)})).json()}catch(e){}
+  const ok=!!(r&&r.ok);$('lerr').textContent=r?r.msg:'저장하지 못했습니다';$('lerr').style.color=ok?'var(--ok)':'var(--bad)';
+  if(ok){roster=r.names;rOn=r.on;rEdit=rSure=null;paintRoster()}
+  return ok;
+}
+async function rosterAdd(){if(await rosterDo({add:$('radd').value})){$('radd').value='';$('rlist').scrollTop=1e6}$('radd').focus()}
+async function saveRoster(){if(await rosterDo({names:$('rnames').value.split(/[\n,]/)}))$('lmodal').style.display='none'}
 async function copyText(t){
   try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(t);return true}}catch(e){}
   const ta=document.createElement('textarea');ta.value=t;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();
@@ -2972,7 +3053,7 @@ async function viewerMenu(){
   const rest=roster.filter(n=>!vs.some(v=>v.name===n));
   pop($('viewers'),'<div class="ph">접속 중 '+vs.length+'명</div>'+vs.map(v=>`<div class="mi plain"><span>${esc(v.name||'이름 없음')}</span><i>${esc(v.ip)} · ${esc(fmt(v.since))}</i></div>`).join('')+
     (rest.length?`<div class="ph" style="max-width:340px;white-space:normal">미접속 ${rest.length}명: ${esc(rest.join(', '))}</div>`:'')+
-    `<div class="mi" data-r="1" style="border-top:1px solid var(--line);margin-top:4px"><span>학생 명단 (실명제 ${roster.length?'켬 · '+roster.length+'명':'끔'})</span></div>`,e=>{if(e.target.closest('[data-r]')){closePop();rosterModal()}});
+    `<div class="mi" data-r="1" style="border-top:1px solid var(--line);margin-top:4px"><span>학생 명단 추가·수정 (실명제 ${roster.length?'켬 · '+roster.length+'명':'끔'})</span></div>`,e=>{if(e.target.closest('[data-r]')){closePop();rosterModal()}});
 }
 async function joinModal(){
   const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname),url=local&&S.join?S.join:location.origin;
@@ -3087,7 +3168,23 @@ $('mbody').onchange=e=>{
 $('mbody').oninput=e=>{if(e.target.id==='pans'){askText[mShown]=e.target.value;askChanged()}};
 function askChanged(){const m=M.find(x=>x.id===mShown);pollErr='';if(m&&isAsk(m.kind))askNote(m)}
 $('glist').onclick=e=>{const b=e.target.closest('[data-n]');if(b){if(es&&b.dataset.n===myName)return ungate();joinAs(b.dataset.n)}};
-$('lcancel').onclick=()=>$('lmodal').style.display='none';
+$('rclose').onclick=()=>$('lmodal').style.display='none';
+$('rbulk').onclick=()=>rosterBulk(!$('lmodal')._bulk);
+$('raddb').onclick=rosterAdd;
+$('radd').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)rosterAdd()};      // 한글을 조합하는 중의 Enter는 글자를 끝내는 것이다
+$('rlist').onkeydown=e=>{
+  if(e.target.id!=='redit')return;
+  if(e.key==='Enter'&&!e.isComposing)rosterDo({rename:[rEdit,e.target.value]});
+  else if(e.key==='Escape'){e.stopPropagation();rEdit=null;paintRoster()}
+};
+$('rlist').onclick=e=>{
+  const b=e.target.closest('[data-r]');if(!b)return;
+  const n=roster[+b.closest('[data-i]').dataset.i],a=b.dataset.r;
+  if(a==='save')return rosterDo({rename:[rEdit,$('redit').value]});
+  if(a==='del'&&rSure===n)return rosterDo({del:n});
+  $('lerr').textContent=a==='del'&&rOn.includes(n)?'접속 중인 학생입니다. 삭제하면 이름을 다시 골라야 합니다':'';$('lerr').style.color='var(--warn)';
+  rEdit=a==='edit'?n:null;rSure=a==='del'?n:null;paintRoster();
+};
 $('lsave').onclick=saveRoster;
 $('copt').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendMsg()}};
 $('msend').onclick=composeModal;

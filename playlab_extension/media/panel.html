@@ -36,6 +36,9 @@ h2{font-size:12px;margin:12px 0 4px;padding-top:10px;border-top:1px solid var(--
 #hnames{color:var(--mut);font-size:12px;word-break:break-all;margin-top:2px}
 label.chk{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;margin-top:6px}
 #hpt{font-size:12px;color:var(--warn);flex:1;min-width:0;word-break:break-all}
+#hros{margin-top:8px;font-size:12px}#hros summary{cursor:pointer}
+#rlist{max-height:220px;overflow:auto}#rlist .r{margin-top:4px}#rlist .r>span{flex:1;min-width:0;word-break:break-word}#rlist i{color:var(--ok);font-style:normal;margin-left:6px}
+#rlist button.sure{color:var(--warn)}
 #mpoll,#pres{display:none}
 #mpoll textarea{margin-top:6px}
 #mpoll input[type=text]{flex:none;width:44px}
@@ -62,6 +65,10 @@ label.chk{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;
     <div class="r"><button id="hcopy">주소 복사</button><button id="hpause" title="멈춘 동안에는 저장해도 학생 화면이 바뀌지 않습니다">일시정지</button><button id="hstop">공유 중지</button></div>
     <div class="r"><span id="hview" class="mut" style="flex:1"></span><button id="hresume" title="웹의 강사 화면을 편집기 탭으로 엽니다(저장 이력, QR 등)">강사 화면 탭</button></div>
     <div id="hnames"></div>
+    <details id="hros"><summary id="hrosT">학생 명단</summary>
+      <div class="r"><input type="text" id="radd" placeholder="추가할 이름 (여러 명은 쉼표로)" spellcheck="false"><button id="raddb">추가</button></div>
+      <div class="mut" id="rhint">이름을 넣으면 실명제가 켜지고, 접속 중인 학생도 자기 이름을 골라야 합니다.</div>
+      <div id="rlist"></div></details>
     <label class="chk" title="보통은 꺼 둡니다. 키·인증서 파일은 켜도 보이지 않습니다"><input type="checkbox" id="henv">.env 파일도 학생에게 보이기</label>
     <div id="henvW" class="mut" style="display:none;color:var(--warn)">.env의 내용이 학생 모두에게 보입니다. 실제 키가 들어 있지 않은지 확인하세요. <button class="link" id="henvGo">켜기</button> <button class="link" id="henvNo">취소</button></div>
 
@@ -113,7 +120,7 @@ addEventListener('message',ev=>{
   else if(m.t==='host')paintHost(m);
   else if(m.t==='upd')$('updt').textContent=m.text||'';
   else if(m.t==='hostWait'){$('hstart').disabled=true;$('hstart').textContent='시작하는 중…';$('hinfo').textContent=m.port+'번 포트로 여는 중…'}
-  else if(m.t==='done'){note(m.message,'ok');if(m.for==='hostMsg'){$('mtext').value=$('mkind').value=$('mopts').value=$('mmin').value=$('msec').value='';$('mmulti').checked=false;pHide=0;kindUi()}}
+  else if(m.t==='done'){note(m.message,'ok');if(m.for==='hostRoster'){rEdit=rSure=null;if(rAdding)$('radd').value='';rAdding=false}if(m.for==='hostMsg'){$('mtext').value=$('mkind').value=$('mopts').value=$('mmin').value=$('msec').value='';$('mmulti').checked=false;pHide=0;kindUi()}}
   else if(m.t==='hostFile'){$('mtext').value=m.text;if(!isPoll($('mkind').value))$('mkind').value='code';kindUi();note(m.name+' 내용을 넣었습니다. "보내기"를 누르세요','ok')}
   else if(m.t==='error'){$('go').disabled=false;$('go').textContent='연결';note(m.message,'err');if(/^host/.test(m.for))send({t:'host'})}
 });
@@ -147,7 +154,7 @@ function paintHost(m){
     $('hfollow').checked=!!m.follow;
     if($('henvW').style.display==='none')$('henv').checked=!!m.env;
     $('hbarL').style.display=m.barOk?'':'none';$('hbar').checked=!!m.bar;
-    paintPoll(m.poll);
+    paintRos();paintPoll(m.poll);
     hPoll=setInterval(()=>send({t:'host'}),3000);return}
   const top=(m.folder||'').split(/[\\/]/).pop(),dirs=m.dirs||[],sel=$('hdir'),was=sel.dataset.f===m.folder?sel.value:null;
   const want=was!==null?was:m.pick!==null&&m.pick!==undefined&&(m.pick===''||dirs.includes(m.pick))?m.pick:(dirs.find(d=>!d.includes('/')&&/shared|공유/i.test(d))??(dirs.length?'-':''));
@@ -178,6 +185,24 @@ $('hbar').onchange=()=>send({t:'hostBar',on:$('hbar').checked});
 function guessKind(t){t=t.trim();if(/^https?:\/\/\S+$/i.test(t))return 'link';
   if(/^#{1,6}\s|^```|^\s*[-*+]\s|^>\s|\[[^\]\n]+\]\([^)\n]+\)|^\|.*\|\s*$/m.test(t))return 'md';
   return /\n|[{}();=]|^\s{2,}\S/.test(t)?'code':'text'}
+// 학생 명단: 한 명씩 추가·수정·삭제. 3초마다 새 상태가 오지만, 달라진 것이 없으면 다시 그리지 않는다(고치던 칸이 사라지지 않게)
+let rEdit=null,rSure=null,rAdding=false;
+function paintRos(){
+  const r=H&&H.roster,el=$('rlist');$('hros').style.display=r?'':'none';if(!r)return;
+  if(rEdit!==null&&!r.names.includes(rEdit))rEdit=null;
+  $('hrosT').textContent=`학생 명단 (${r.names.length?r.names.length+'명, 실명제 켬':'실명제 끔'})`;$('rhint').style.display=r.names.length?'none':'';
+  const h=r.names.map((n,i)=>`<div class="r" data-i="${i}">`+(rEdit===n?`<input type="text" id="redit" maxlength="30" value="${esc(n)}"><button data-r="save">저장</button><button data-r="no">취소</button>`:
+    `<span>${esc(n)}${r.on.includes(n)?'<i>접속 중</i>':''}</span><button data-r="edit">수정</button><button data-r="del"${rSure===n?' class="sure"':''}>${rSure===n?'정말 삭제':'삭제'}</button>`)+'</div>').join('');
+  if(el._h===h||(rEdit!==null&&el._e===rEdit))return;
+  el._h=h;el._e=rEdit;el.innerHTML=h;const e=$('redit');if(e){e.focus();e.select()}
+}
+const rAdd=()=>{if(!$('radd').value.trim()){note('추가할 이름을 적어 주세요','err');return}rAdding=true;send({t:'hostRoster',add:$('radd').value})};
+$('raddb').onclick=rAdd;$('radd').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)rAdd()};
+$('rlist').onkeydown=e=>{if(e.target.id!=='redit')return;if(e.key==='Enter'&&!e.isComposing)send({t:'hostRoster',rename:[rEdit,e.target.value]});else if(e.key==='Escape'){rEdit=null;paintRos()}};
+$('rlist').onclick=e=>{const b=e.target.closest('[data-r]');if(!b)return;const n=H.roster.names[+b.closest('[data-i]').dataset.i],a=b.dataset.r;
+  if(a==='save')return send({t:'hostRoster',rename:[rEdit,$('redit').value]});
+  if(a==='del'&&rSure===n)return send({t:'hostRoster',del:n});
+  rEdit=a==='edit'?n:null;rSure=a==='del'?n:null;paintRos()};
 // 투표와 문제(객관식·주관식): 결과는 바로 아래에 보인다. 문제의 마크다운은 학생 화면과 강사 화면 탭에서 그려진다
 let pHide=0,pWho=false;
 const isPoll=k=>['poll','quiz','short'].includes(k);

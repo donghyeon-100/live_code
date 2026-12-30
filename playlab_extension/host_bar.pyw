@@ -8,6 +8,7 @@ PlayLab은 확장에 단축키도, 옆 막대 밖의 화면도 주지 않는다.
     일시정지      학생 화면을 멈춘다 / 다시 보낸다
     팝업          글, 투표, 문제(객관식·주관식)를 접속자 전체에 띄운다. 결과는 작은 창에 바로 보인다
     따라가기      편집기에서 파일을 옮기면 학생에게 알린다
+    명단          실명제 학생 명단에 이름을 추가하고, 고치고, 삭제한다
 
 단축키로 쓰려면 이 파일을 --do 로 부른다. 막대가 떠 있는 동안만 된다.
 
@@ -293,6 +294,13 @@ def main() -> int:
         except RuntimeError as e:
             q.put(("poll_sent", False, str(e)))
 
+    def ask_roster(body=None):               # 명단을 읽거나(None) 고친 뒤 다시 읽는다
+        try:
+            text = call(port, key, "roster", body).get("message") if body else ""
+            q.put(("roster", call(port, key, "roster", timeout=3), text or "", "ok"))
+        except RuntimeError as e:
+            q.put(("roster", None, str(e), "err"))
+
     def get_poll():
         try:
             q.put(("poll", call(port, key, "poll", timeout=3).get("poll")))
@@ -370,6 +378,7 @@ def main() -> int:
     b_pause = flat("일시정지", lambda: work(ask, "pause", {"toggle": True}))
     b_msg = flat("팝업", lambda: popup())
     b_follow = flat("따라가기", lambda: work(ask, "follow", {"on": not st["follow"]}))
+    flat("명단", lambda: roster())
 
     note = None
     if BARE:
@@ -527,6 +536,119 @@ def main() -> int:
                 w.deiconify()
                 w.lift()
         paint_left()
+
+    ros = {"w": None, "paint": None}
+
+    def roster():                            # 학생 명단 창
+        if ros["w"] is not None and ros["w"].winfo_exists():
+            ros["w"].lift()
+            return work(ask_roster)
+        w = ros["w"] = tk.Toplevel(root)
+        w.title("학생 명단")
+        w.attributes("-topmost", True)
+        w.withdraw()
+        w.resizable(False, False)
+        d = {"names": [], "on": [], "sure": None, "clear": False}
+        box = ttk.Frame(w, padding=px(10))
+        box.pack(fill="both", expand=True)
+        info = ttk.Label(box, font=f_ui, wraplength=px(300), justify="left")
+        info.pack(anchor="w")
+        area = ttk.Frame(box)
+        area.pack(fill="both", expand=True, pady=px(6))
+        li = tk.Listbox(area, height=12, font=f_ui, activestyle="none", exportselection=False, highlightthickness=1, relief="flat")
+        sb = ttk.Scrollbar(area, command=li.yview)
+        li.config(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        li.pack(side="left", fill="both", expand=True)
+        e = ttk.Entry(box, font=f_ui)
+        e.pack(fill="x")
+        foot = ttk.Frame(box)
+        foot.pack(fill="x", pady=(px(6), 0))
+        said = tk.Label(box, text="", font=f_ui, anchor="w", justify="left", wraplength=px(300))
+        said.pack(fill="x", pady=(px(4), 0))
+
+        def tell(text, bad=False):
+            said.config(text=text, fg="#c0392b" if bad else "#2c7a51")
+
+        def picked():
+            s = li.curselection()
+            return d["names"][s[0]] if s else None
+
+        def calm_del():
+            d["sure"] = None
+            b_del.config(text="삭제")
+
+        def choose(_=None):                  # 고른 이름을 아래 칸에 넣는다. 고쳐서 "이름 수정"을 누른다
+            calm_del()
+            if picked():
+                e.delete(0, "end")
+                e.insert(0, picked())
+
+        def later(fn):                       # 조합 중이던 마지막 글자가 들어올 틈을 준 뒤에 읽는다
+            if WIN:
+                ime_finish()
+            w.after(80, lambda: fn() if w.winfo_exists() else None)
+
+        def add():
+            calm_del()
+            if not e.get().strip():
+                return tell("추가할 이름을 적어 주세요 (여러 명은 쉼표로)", True)
+            d["clear"] = True
+            work(ask_roster, {"add": e.get()})
+
+        def rename():
+            calm_del()
+            if not picked():
+                return tell("고칠 이름을 목록에서 고르세요", True)
+            d["clear"] = True
+            work(ask_roster, {"rename": [picked(), e.get()]})
+
+        def delete():
+            n = picked()
+            if not n:
+                return tell("삭제할 이름을 목록에서 고르세요", True)
+            if d["sure"] != n:               # 두 번 눌러야 지운다
+                d["sure"] = n
+                b_del.config(text="정말 삭제")
+                return tell(f"{n}: 접속 중인 학생입니다. 삭제하면 이름을 다시 골라야 합니다" if n in d["on"] else f"{n}: 한 번 더 누르면 삭제합니다", True)
+            calm_del()
+            d["clear"] = True
+            work(ask_roster, {"del": n})
+
+        def paint_names(data, text, how):
+            if not w.winfo_exists():
+                return
+            if data is not None:
+                at, was = li.yview()[0], picked()
+                more = len(data["names"]) > len(d["names"]) > 0
+                d["names"], d["on"] = list(data["names"]), list(data.get("on") or [])
+                li.delete(0, "end")
+                for n in d["names"]:
+                    li.insert("end", n + ("   ● 접속 중" if n in d["on"] else ""))
+                if d["clear"]:
+                    e.delete(0, "end")
+                elif was in d["names"]:
+                    li.selection_set(d["names"].index(was))
+                li.yview_moveto(1 if more else at)
+                info.config(text=f"{len(d['names'])}명 · 실명제 켬" if d["names"] else
+                            "실명제 꺼짐. 이름을 넣으면 켜지고, 접속 중인 학생도 자기 이름을 골라야 합니다")
+            d["clear"] = False
+            if text:
+                tell(text, how == "err")
+            if not w.winfo_viewable():
+                place(w)
+                w.deiconify()
+                w.lift()
+                e.focus_set()
+        ros["paint"] = paint_names
+        ttk.Button(foot, text="추가", command=lambda: later(add)).pack(side="left")
+        ttk.Button(foot, text="이름 수정", command=lambda: later(rename)).pack(side="left", padx=px(4))
+        b_del = ttk.Button(foot, text="삭제", command=delete)
+        b_del.pack(side="left")
+        li.bind("<<ListboxSelect>>", choose)
+        e.bind("<Return>", lambda _e: later(rename if picked() else add))
+        w.bind("<Escape>", lambda _e: w.destroy())
+        work(ask_roster)
 
     def popup():                             # 팝업 메시지를 적는 작은 창
         if pop["w"] is not None and pop["w"].winfo_exists():
@@ -729,6 +851,9 @@ def main() -> int:
                         results()
                     elif pop["fail"]:
                         pop["fail"](m[2])
+                elif m[0] == "roster":
+                    if ros["paint"]:
+                        ros["paint"](*m[1:])
                 elif m[0] == "poll":
                     paint_poll(m[1])
                 elif m[0] == "do":           # Windows 단축키

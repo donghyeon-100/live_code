@@ -497,6 +497,37 @@ class ServerTest(unittest.TestCase):
         self.get("/api/roster", admin=True, body={"names": ["라마바"]})                      # 명단에서 빠지면 다시 골라야 한다
         self.assertIsNotNone(self.until(b, "need"))
 
+    def test_58b_edit_roster_one_by_one(self):
+        edit = lambda **k: self.get("/api/roster", admin=True, body=k)[1]
+        self.addCleanup(self.get, "/api/roster", True, {"names": []})
+        self.assertEqual(self.get("/api/roster", body={"add": "가"})[0], 403)                # 학생은 못 고친다
+        self.assertEqual(edit(add="하나, 둘\n하나")["names"], ["하나", "둘"])
+        self.assertEqual(edit(add="둘,셋")["names"], ["하나", "둘", "셋"])                    # 있는 이름은 건너뛴다
+        for bad in ({"add": " , "}, {"add": "둘"}, {"add": 3}, {"del": "없음"}, {"rename": ["없음", "가"]}, {"rename": ["하나", "둘"]},
+                    {"rename": ["하나", " "]}, {"rename": "하나"}, {"add": ",".join(map(str, range(198)))}, {}):
+            r = edit(**bad)
+            self.assertFalse(r["ok"], bad)
+            self.assertTrue(r["msg"])
+            self.assertEqual(r["names"], ["하나", "둘", "셋"])
+        # 이름을 고쳐도 접속 중인 학생은 끊기지 않고, 낸 답도 그 사람 것으로 남는다
+        self.assertTrue(self.get("/api/join", body={"c": "e1", "name": "하나"})[1]["ok"])
+        s = self.events("e1")
+        self.assertEqual(self.until(s, "you")["you"], "하나")
+        self.assertTrue(self.get("/api/msg", admin=True, body={"kind": "short", "text": "q"})[1]["ok"])
+        pid = self.get("/api/msgs")[1]["msgs"][-1]["id"]
+        self.assertTrue(self.get("/api/vote", body={"c": "e1", "id": pid, "text": "답"})[1]["ok"])
+        r = edit(rename=["하나", "하나 A"])
+        self.assertEqual((r["ok"], r["names"], r["on"]), (True, ["하나 A", "둘", "셋"], ["하나 A"]))
+        while self.until(s, "you")["you"] != "하나 A":
+            pass
+        self.assertIn("하나 A", [v["name"] for v in self.get("/api/viewers", admin=True)[1]["viewers"]])
+        m = self.get("/api/msgs", admin=True)[1]["msgs"][-1]
+        self.assertEqual((m["answers"], m["rest"]), ([{"name": "하나 A", "text": "답"}], ["둘", "셋"]))
+        self.assertEqual(self.get("/api/msgs?c=e1")[1]["msgs"][-1]["mine"], "답")
+        self.assertEqual(json.loads((self.data / "roster.json").read_text(encoding="utf-8"))["names"], ["하나 A", "둘", "셋"])
+        self.assertEqual(edit(**{"del": "하나 A"})["names"], ["둘", "셋"])                    # 지우면 다시 골라야 한다
+        self.assertIsNotNone(self.until(s, "need"))
+
     def test_59_polls(self):
         send = lambda **k: self.get("/api/msg", admin=True, body=dict({"kind": "poll", "text": "질문", "opts": ["가", "나", "다"]}, **k))[1]
         last = lambda c="", admin=False: self.get("/api/msgs?c=" + c, admin=admin)[1]["msgs"][-1]

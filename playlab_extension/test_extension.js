@@ -224,6 +224,13 @@ async function start(ctx, ext) { process.env.LIVE_CODE_EXT_PORT = String(await f
     await next("done", () => handler({ t: "hostMsg", kind: "short", text: "왜?" })); po = (await lc("host/poll")).j.poll;
     ok(po.kind === "short" && po.open && Array.isArray(po.answers), "강사: 옆 막대에서 주관식 문제를 냄");
     await lc("host/pollend", { id: po.id }); ok((await lc("host/poll")).j.poll.open === false, "막대: 문제 끝내기");
+    ok((await lc("host/roster")).j.names.length === 0, "막대: 명단이 비어 있음");
+    br = await lc("host/roster", { add: "가나, 다라" }); ok(/추가/.test(br.j.message) && (await lc("host/roster")).j.names.join() === "가나,다라", "막대: 명단에 이름 추가");
+    br = await lc("host/roster", { rename: ["가나", "다라"] }); ok(br.status === 400 && /이미/.test(br.j.message), "막대: 명단에 있는 이름으로는 못 고침");
+    await next("done", () => handler({ t: "hostRoster", rename: ["가나", "마바"] }));
+    ok(await until(() => { const h = last("host"); return h && h.roster && h.roster.names.join() === "마바,다라"; }, "명단"), "강사: 옆 막대에서 이름을 고침");
+    await lc("host/roster", { names: [] }); ok((await lc("host/roster")).j.names.length === 2, "막대: 명단을 통째로 바꾸는 요청은 넘기지 않음");
+    for (const n of ["마바", "다라"]) await next("done", () => handler({ t: "hostRoster", del: n })); ok((await lc("host/roster")).j.names.length === 0, "강사: 옆 막대에서 이름을 삭제함");
     await lc("host/follow", { on: true }); ok(state.follow === true && (await lc("host/state")).j.follow === true, "막대: 따라가기 켬"); await lc("host/follow", { on: false });
     ok((await lc("host/point", { clear: true })).status === 200 && (await stNow()).point === null, "막대: 여기 보세요 지우기");
     // 단축키용: host_bar.pyw --do … 는 막대가 적어 둔 주소로 한 가지 일을 시킨다

@@ -320,11 +320,11 @@ function activate(context) {
     if (starting) return;
     if (host && !(await mine())) await lost();          // 꺼졌거나 다른 프로그램이 그 포트를 쓰고 있다
     if (!host) return post({ t: "host", on: false, folder: folderPath(), dirs: shareDirs(), pick: context.globalState.get(pickKey(), null), want: context.globalState.get("hostPort", 8000) });
-    const [s, st, vw] = await Promise.all([hostGet("/api/status"), hostGet("/api/state"), hostGet("/api/viewers").catch(() => ({ viewers: [] }))]);
+    const [s, st, vw, ros] = await Promise.all([hostGet("/api/status"), hostGet("/api/state"), hostGet("/api/viewers").catch(() => ({ viewers: [] })), hostGet("/api/roster").catch(() => null)]);
     const poll = await pollNow(st.mseq).catch(() => null);
     if (!host) return;
     barStart();
-    post({ t: "host", on: true, poll, folder: host.root, port: host.port, join: s.join, viewers: s.viewers, paused: s.paused, files: s.files, env: !!s.env,
+    post({ t: "host", on: true, poll, roster: ros, folder: host.root, port: host.port, join: s.join, viewers: s.viewers, paused: s.paused, files: s.files, env: !!s.env,
       names: (vw.viewers || []).map((v) => String(v.name || v.ip || "이름 없음")).slice(0, 100), point: st.point || null,
       file: activeRel(), follow: !!context.globalState.get("follow", false), bar: !!bar, barOk: fs.existsSync(barFile()) });
   }
@@ -358,6 +358,7 @@ function activate(context) {
     if (!instructor) throw new Error("강사용 확장에서만 됩니다");
     const on = !!host && (await mine());
     if (op === "poll") return { poll: on ? await lastPoll() : null };      // 가장 최근 투표·문제와 결과
+    if (op === "roster" && req.method !== "POST") return on ? await hostGet("/api/roster") : { names: [], on: [] };
     if (op === "state") {
       if (!on) return { on: false };
       const [s, st] = await Promise.all([hostGet("/api/status"), hostGet("/api/state")]);
@@ -378,6 +379,7 @@ function activate(context) {
         await context.globalState.update("follow", !!m.on);
         message = m.on ? "파일 따라가기를 켰습니다" : "파일 따라가기를 껐습니다";
       } else if (op === "pollend") message = await endPoll(m.id);
+      else if (op === "roster") message = await editRoster(m);
       else throw new Error("없는 요청");
     } catch (e) { say(e && e.message ? e.message : String(e), "err"); throw e; }
     say(message, "ok");
@@ -440,6 +442,13 @@ function activate(context) {
       ...(ASKS.includes(m.kind) ? { opts: m.opts, multi: !!m.multi, secs: m.secs || 0 } : {}) });
     if (!r.ok) throw new Error(r.msg || "보내지 못했습니다");
     return m.kind === "poll" ? "투표를 보냈습니다" : ASKS.includes(m.kind) ? "문제를 냈습니다" : "팝업 메시지를 보냈습니다";
+  }
+  // 학생 명단에서 한 사람씩: { add: 이름들 } | { rename: [전, 뒤] } | { del: 이름 }. 명단을 통째로 바꾸는 names는 넘기지 않는다
+  async function editRoster(m) {
+    const b = m.add !== undefined ? { add: String(m.add) } : m.del !== undefined ? { del: String(m.del) } : { rename: m.rename };
+    const r = await hostPost("/api/roster", b);
+    if (!r.ok) throw new Error(r.msg || "명단을 고치지 못했습니다");
+    return r.msg;
   }
   async function lastPoll() { return ((await hostGet("/api/msgs")).msgs || []).filter((x) => ASKS.includes(x.kind)).pop() || null; }
   async function endPoll(id) { await hostPost("/api/msg", { end: id }); return "끝냈습니다"; }
@@ -558,6 +567,7 @@ function activate(context) {
           }
           else if (m.t === "hostPoint") done = await sendPoint(m);
           else if (m.t === "hostMsg") done = await sendMsg(m);
+          else if (m.t === "hostRoster") done = await editRoster(m);
           else if (m.t === "hostPollEnd") done = await endPoll(m.id);
           else if (m.t === "hostFollow") await context.globalState.update("follow", !!m.on);
           else if (m.t === "hostBar") {                       // 막대 창 켜고 끄기
